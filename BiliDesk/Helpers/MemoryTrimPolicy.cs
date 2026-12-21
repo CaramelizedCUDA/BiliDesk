@@ -25,6 +25,29 @@ public static class MemoryTrimPolicy
     public const int PlaybackCooldownMs = 5 * 60_000;
 
     /// <summary>
+    /// 温和回收(后台并发 GC)的内存涨幅闸门: 距上次真回收私有内存又涨了这么多才值得再收一次。
+    /// 96MB 取自原 MemoryTrim.TrimThresholdBytes 的调优结论(见那里的说明), 移到这里便于单测。
+    /// </summary>
+    public const long BackgroundThresholdBytes = 96L * 1024 * 1024;
+
+    /// <summary>
+    /// 现在该不该做一次后台并发回收(不阻塞 UI、不压缩 LOH、不交还工作集)。
+    ///
+    /// 默认有 96MB 涨幅闸门: <see cref="MemoryTrim.RequestTrim"/> 挂在每次切页/切 tab 上,
+    /// 涨得不够多就跳过, 免得来回点几下就连续做 gen2 回收、跟 UI 线程抢 CPU。
+    /// <paramref name="releasedHeavyContent"/> = true 用于"刚关掉一个占内存的大窗口"的时刻:
+    /// 调用方明确知道刚释放了一大批视觉对象/位图, 不管账面涨幅是否到 96MB 都立刻收一次 ——
+    /// 仍然是后台并发回收(不阻塞主界面), 只是绕开闸门; 交还工作集留给不可见的空闲路径。
+    /// 内存读数拿不到(返回 0)时按"不知道"放行。
+    /// </summary>
+    public static bool ShouldBackgroundCollect(long privateBytes, long baselineBytes, bool releasedHeavyContent)
+    {
+        if (releasedHeavyContent) return true;
+        if (privateBytes <= 0 || baselineBytes <= 0) return true;
+        return privateBytes - baselineBytes >= BackgroundThresholdBytes;
+    }
+
+    /// <summary>
     /// 现在该不该做一次播放期温和回收。
     /// </summary>
     /// <param name="nowTick">当前 <c>Environment.TickCount64</c></param>

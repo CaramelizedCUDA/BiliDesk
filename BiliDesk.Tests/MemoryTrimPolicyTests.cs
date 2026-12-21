@@ -58,4 +58,41 @@ public class MemoryTrimPolicyTests
         // 回收之后内存掉回基线以下: 差值为负, 不该触发
         Assert.False(MemoryTrimPolicy.ShouldPlaybackTrim(Now, 0, 100L * 1024 * 1024, 500L * 1024 * 1024));
     }
+
+    // ------------------------------------------------------------ 后台并发回收(切页 / 关播放器)
+
+    [Fact]
+    public void 后台回收_默认有96MB涨幅闸门()
+    {
+        var baseline = 500L * 1024 * 1024;
+        Assert.Equal(96L * 1024 * 1024, MemoryTrimPolicy.BackgroundThresholdBytes);
+        // 涨得不够多: 跳过, 免得来回切页连续做 gen2
+        Assert.False(MemoryTrimPolicy.ShouldBackgroundCollect(
+            baseline + MemoryTrimPolicy.BackgroundThresholdBytes - 1, baseline, releasedHeavyContent: false));
+        Assert.False(MemoryTrimPolicy.ShouldBackgroundCollect(baseline + 1, baseline, releasedHeavyContent: false));
+        // 刚好到阈值 / 超过阈值: 放行
+        Assert.True(MemoryTrimPolicy.ShouldBackgroundCollect(
+            baseline + MemoryTrimPolicy.BackgroundThresholdBytes, baseline, releasedHeavyContent: false));
+        Assert.True(MemoryTrimPolicy.ShouldBackgroundCollect(
+            baseline + MemoryTrimPolicy.BackgroundThresholdBytes * 2, baseline, releasedHeavyContent: false));
+    }
+
+    [Fact]
+    public void 后台回收_刚关掉播放器释放了大批内容时绕开闸门()
+    {
+        // 关窗释放的几百 MB 位图常常落在 96MB 闸门之内: 明确释放过大块内容时必须照样回收(仍是后台并发, 不阻塞 UI)。
+        var baseline = 900L * 1024 * 1024;
+        Assert.True(MemoryTrimPolicy.ShouldBackgroundCollect(baseline - 300L * 1024 * 1024, baseline, releasedHeavyContent: true));
+        Assert.True(MemoryTrimPolicy.ShouldBackgroundCollect(baseline, baseline, releasedHeavyContent: true));
+        Assert.True(MemoryTrimPolicy.ShouldBackgroundCollect(baseline + 1024, baseline, releasedHeavyContent: true));
+    }
+
+    [Fact]
+    public void 后台回收_拿不到内存读数时放行_比基线低时默认不回收()
+    {
+        Assert.True(MemoryTrimPolicy.ShouldBackgroundCollect(0, 500L * 1024 * 1024, releasedHeavyContent: false));
+        Assert.True(MemoryTrimPolicy.ShouldBackgroundCollect(500L * 1024 * 1024, 0, releasedHeavyContent: false));
+        // 已经比基线低(回落后): 默认不再触发
+        Assert.False(MemoryTrimPolicy.ShouldBackgroundCollect(100L * 1024 * 1024, 500L * 1024 * 1024, releasedHeavyContent: false));
+    }
 }

@@ -256,7 +256,10 @@ public partial class PlayerWindow : FluentWindow
         // 主动松掉"占地大"的那几处引用, 再请求一次回收 + 把空出来的物理页交还系统。
         // 顺序不能反: 先松引用, 紧接着那次回收才有东西可收 —— 对用户就是"关掉视频内存数字马上掉"。
         ReleaseHeavyContent();
-        MemoryTrim.RequestTrimAndRelease();
+        // 用户关掉播放器后通常立刻回主界面操作: 这里只做后台并发回收(绕开 96MB 闸门, 仍能释放托管堆/位图),
+        // 不在主界面可见时做阻塞式 gen2 + EmptyWorkingSet —— 那会让主界面 STW 一下、并把刚预热好的
+        // 首页卡片/封面/字体页清出工作集, 下一次点击/滚动付一批软缺页。工作集交还留给不可见的空闲回收。
+        MemoryTrim.RequestBackgroundRelease();
         // 把焦点/激活权交还主窗口, 避免关闭后主界面不响应输入。
         // 但如果此刻已经有新的播放器窗口接管(_window 已指向别人), 就绝不能抢焦点 ——
         // 否则新窗口会被挤到后台, 看起来就像"点了视频又立刻退出了"。

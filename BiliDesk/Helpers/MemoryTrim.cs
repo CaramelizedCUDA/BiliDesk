@@ -19,7 +19,9 @@ namespace BiliDesk.Helpers;
 /// 两条路径必须分开:
 /// · <see cref="RequestTrim"/> —— 高频(切页/切 tab), 一律不阻塞 UI 线程
 ///   (后台并发回收 + 在后台线程等终结器), 否则几百 MB 位图时 UI 会停上百毫秒。
-/// · <see cref="RequestTrimAndRelease"/> —— 低频(关闭播放器), 才做阻塞式 + 压缩 LOH + 交还工作集。
+/// · <see cref="RequestTrimAndRelease"/> —— 只留给真正不可见的时刻: 阻塞式 + 压缩 LOH + 交还工作集。
+/// · <see cref="RequestBackgroundRelease"/> —— 刚关掉播放器(释放了一大批位图)但用户马上要回主界面操作:
+///   后台并发回收(绕开 96MB 闸门, 不阻塞主界面), 不主动清空工作集。
 /// </summary>
 public static class MemoryTrim
 {
@@ -27,6 +29,8 @@ public static class MemoryTrim
     private static Timer? _pending;
     private static bool _releaseWorkingSet;
     private static bool _heavy;
+    /// <summary>本轮合并里是否有人明确释放过一大批内容(绕开后台回收的涨幅闸门, 见 RequestBackgroundRelease)。</summary>
+    private static bool _releasedHeavyContent;
 
     /// <summary>
     /// 温和回收的内存闸门: 距上次回收之后进程私有内存又涨了这么多才值得再收一次。
@@ -38,7 +42,7 @@ public static class MemoryTrim
     /// 阈值取得比较宽(96MB): 目的是把无意义的高频回收挡掉, 真的堆了一大块照样会收。
     /// 首次调用(_lastTrimBytes == 0)直接放行: 启动阶段没有任何基线, 不该被闸门挡住。
     /// </summary>
-    private const long TrimThresholdBytes = 96L * 1024 * 1024;
+    private const long TrimThresholdBytes = MemoryTrimPolicy.BackgroundThresholdBytes;
 
     /// <summary>上一次真正回收完成时的进程私有内存(0 = 还没有基线)</summary>
     private static long _lastTrimBytes;
@@ -61,12 +65,28 @@ public static class MemoryTrim
     public static void RequestTrim() => Request(releaseWorkingSet: false, heavy: false);
 
     /// <summary>
+    /// 刚释放了一大批视觉内容(关闭播放器窗口), 但用户通常马上回到主界面继续操作:
+    /// 走后台并发回收, 但不交还工作集、不做阻塞式 GC。
+    ///
+    /// 为什么不能沿用 <see cref="RequestTrim"/>: 它有 96MB 涨幅闸门, 关窗释放的几百 MB 位图
+    /// 往往在闸门之内就被跳过, 托管堆和位图原生缓冲要等到下一次别的触发点才回收;
+    /// 为什么不能沿用 <see cref="RequestTrimAndRelease"/>: 那是阻塞式 gen2 + 压缩 LOH +
+    /// EmptyWorkingSet, 发生在关窗后约 800ms —— 正好压在主界面刚回到前台、用户点击/滚动的时刻:
+    /// 一次全进程 STW 回收, 随后把首页卡片/封面/字体刚预热好的物理页全标记为可回收,
+    /// 下一次鼠标移动/滚动要付一批软缺页, 手感就是"关掉播放器后主界面反而发涩"。
+    /// 这里仍会清掉托管堆里的大块与位图(终结器在后台线程等), 只是不阻塞主界面;
+    /// 物理工作集交还给已有的不可见空闲路径(收托盘/最小化/失焦后隐藏, 见 RequestIdleRelease)。
+    /// </summary>
+    public static void RequestBackgroundRelease()
+        => Request(releaseWorkingSet: false, heavy: false, releasedHeavyContent: true);
+
+    /// <summary>
     /// 播放期间的温和回收: 长时间看视频/直播时内存只涨不落的问题。
     ///
     /// 与 <see cref="RequestTrim"/> 同一条非阻塞路径(后台并发回收, UI 线程不参与),
     /// 但闸门更保守 —— 256MB + 5 分钟冷却, 判据见 <see cref="MemoryTrimPolicy"/>。
     /// 绝不在这里交还工作集 / 压缩 LOH: 那两件事会停住 UI 上百毫秒, 播放中就是一次卡顿。
-    /// 真正的"数字回落"留给关窗那一次 <see cref="RequestTrimAndRelease"/>。
+    /// 真正的"数字回落"留给不可见时刻的空闲回收(<see cref="RequestTrimAndRelease"/>)。
     /// </summary>
     public static void RequestPlaybackTrim()
     {
@@ -88,12 +108,12 @@ public static class MemoryTrim
     /// <summary>
     /// 重载之后请求回收: 除了托管回收, 还压缩大对象堆, 并把已经空出来的物理页交还系统。
     ///
-    /// 只给"刚刚放掉一大批东西"的地方用 —— 目前就是播放器窗口关闭: 它手里有视频解码缓冲、
+    /// 只给"刚刚放掉一大批东西"且窗口/主界面已不可见的地方用: 它手里有视频解码缓冲、
     /// 封面/头像位图、整条弹幕列表和评论树。.NET 的 GC 释放了内存却不会主动把物理页还给系统
     /// (工作集只增不减), 这里显式交还一次, 任务管理器里的数字才会真的掉下去。
     ///
-    /// 这是阻塞式回收(会短暂停住 UI 线程), 所以只能用在"刚关掉一个窗口"这种一次性时刻,
-    /// 绝不能用在切页 / 切 tab 这种高频路径上, 见 RequestTrim。
+    /// 这是阻塞式回收(会短暂停住 UI 线程), 只能用在不可见的时刻。
+    /// 关闭播放器后用户马上回主界面操作的场景改走 <see cref="RequestBackgroundRelease"/>。
     /// </summary>
     public static void RequestTrimAndRelease() => Request(releaseWorkingSet: true, heavy: true);
 
@@ -158,7 +178,7 @@ public static class MemoryTrim
         catch { return 0; }
     }
 
-    private static void Request(bool releaseWorkingSet, bool heavy)
+    private static void Request(bool releaseWorkingSet, bool heavy, bool releasedHeavyContent = false)
     {
         lock (Gate)
         {
@@ -166,26 +186,29 @@ public static class MemoryTrim
             // 否则重载那次会被前面那次的合并窗口吞掉。
             if (releaseWorkingSet) _releaseWorkingSet = true;
             if (heavy) _heavy = true;
+            if (releasedHeavyContent) _releasedHeavyContent = true;
             if (_pending != null) return;
 
             _pending = new Timer(_ =>
             {
-                bool release, heavyNow;
+                bool release, heavyNow, force;
                 lock (Gate)
                 {
                     _pending?.Dispose();
                     _pending = null;
                     release = _releaseWorkingSet;
                     heavyNow = _heavy;
+                    force = _releasedHeavyContent;
                     _releaseWorkingSet = false;
                     _heavy = false;
+                    _releasedHeavyContent = false;
                 }
-                Collect(release, heavyNow);
+                Collect(release, heavyNow, force);
             }, null, 800, Timeout.Infinite);
         }
     }
 
-    private static void Collect(bool releaseWorkingSet, bool heavy)
+    private static void Collect(bool releaseWorkingSet, bool heavy, bool force = false)
     {
         try
         {
@@ -193,9 +216,10 @@ public static class MemoryTrim
             else
             {
                 // 温和路径的内存闸门: 距上次回收涨得不够多就跳过 —— 见 TrimThresholdBytes。
+                // force(刚关掉播放器释放了一大批内容)绕开闸门, 但仍是后台并发回收。
                 var now = PrivateBytes();
                 var baseline = Interlocked.Read(ref _lastTrimBytes);
-                if (now > 0 && baseline > 0 && now - baseline < TrimThresholdBytes) return;
+                if (!MemoryTrimPolicy.ShouldBackgroundCollect(now, baseline, force)) return;
                 CollectBackground();
             }
         }
@@ -208,7 +232,7 @@ public static class MemoryTrim
     /// <summary>
     /// 阻塞式回收: gen2 全量 + 压缩大对象堆 + 等终结器跑完 + (可选)交还工作集。
     /// 数字掉得最快最彻底, 代价是 UI 线程会停住 —— 几百 MB 位图时实测能到上百毫秒。
-    /// 只给"刚刚放掉一大批东西"的一次性时刻用(关闭播放器)。
+    /// 只给"刚刚放掉一大批东西"且不可见的时刻用(收托盘/最小化/退出)。
     /// </summary>
     private static void CollectBlocking(bool releaseWorkingSet)
     {
