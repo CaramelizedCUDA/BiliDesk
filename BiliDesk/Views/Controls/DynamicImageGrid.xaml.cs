@@ -207,6 +207,21 @@ public partial class DynamicImageGrid : UserControl
             layered.Children.Add(backdrop);
             layered.Children.Add(inner);
             content = layered;
+
+            // 高斯模糊背景是纯装饰、只跟背景位图有关: 首次布局后把模糊结果固化成位图缓存。
+            // 动态列表是虚拟化的像素滚动, 滚动时每帧都会重新采样带 Effect 的这层; 有缓存后
+            // 只是平移一张纹理。按显示器 DPI 栅格化避免高 DPI 下发虚; 背景位图变化(异步贴图/释放)
+            // 会让缓存自动失效重绘。只包 backdrop 这一层, 主图与文字不受影响。
+            layered.Loaded += (_, _) =>
+            {
+                if (backdrop.CacheMode != null) return;
+                var dpi = VisualTreeHelper.GetDpi(backdrop);
+                backdrop.CacheMode = new BitmapCache
+                {
+                    RenderAtScale = ScrollCachePolicy.RenderAtScale(dpi.DpiScaleX, dpi.DpiScaleY),
+                    SnapsToDevicePixels = false,
+                };
+            };
         }
 
         var tile = new Border

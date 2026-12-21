@@ -121,6 +121,8 @@ public class CardWallPanel : Panel
             else
             {
                 ReleaseOffscreenCovers();
+                // 页面/tab 被隐藏: 滚动缓存没有意义了, 立刻撤掉(不能把位图缓存留在隐藏页上占显存)。
+                ClearScrollCache();
                 // 隐藏超过一小会儿后, 把**视口那一屏**也放掉 —— 隐藏页/隐藏 tab 不需要
                 // 常驻任何封面(内存优先, 回来时再按可见带补, 见 Cover.Restore)。
                 ScheduleFullReleaseWhenHidden();
@@ -662,6 +664,7 @@ public class CardWallPanel : Panel
         // 待收的内存回收跟着墙一起停: 墙被摘掉(页面销毁)后不该再排 GC
         _trimIdleTimer?.Stop();
         _trimPending = false;
+        ClearScrollCache();
         StopCoverHeartbeat();
     }
 
@@ -697,10 +700,91 @@ public class CardWallPanel : Panel
         // 记下用户正在滚的时刻: 封面释放引发的强制 GC 必须等滚动停下来再做
         // (见 RequestTrimWhenIdle —— 滚动中触发 gen2 GC 正是"卡一下"的来源)。
         _lastCoverScrollTick = Environment.TickCount64;
+        // 纵向滚动期间给视口内卡片临时挂 BitmapCache(见 ScrollCachePolicy):
+        // 滚动帧只平移已栅格化的位图, 停手后由计时器撤掉恢复实时渲染。
+        if (e.VerticalChange != 0)
+        {
+            _lastScrollCacheTick = _lastCoverScrollTick;
+            ApplyScrollCache();
+        }
         // 只有纵向偏移/视口变化才影响可见带; 内容高度变化(分帧填充)也要重扫
         if (e.VerticalChange == 0 && e.ViewportHeightChange == 0 &&
             e.ExtentHeightChange == 0) return;
         QueueCoverWindow();
+    }
+
+    // ------------------------------------------------------------ 滚动期位图缓存
+
+    /// <summary>最近一次纵向滚动的时刻(TickCount64; 0 = 最近没有滚动)。见 ScrollCachePolicy。</summary>
+    private long _lastScrollCacheTick;
+
+    /// <summary>被我们挂上 BitmapCache 的卡片容器(只撤自己设的, 不动样式/别处设的缓存)。</summary>
+    private readonly List<UIElement> _scrollCached = new();
+
+    /// <summary>滚动停手后负责撤缓存的计时器(只在缓存生效期间运行)。</summary>
+    private DispatcherTimer? _scrollCacheTimer;
+
+    /// <summary>滚动期缓存的撤销检查间隔(毫秒)。比 HoldMs 小, 停手后最多多等一拍。</summary>
+    private const int ScrollCacheCheckMs = 60;
+
+    /// <summary>
+    /// 滚动中给视口内的卡片挂上 BitmapCache, 并把已经滚出视口(或用户正悬停)的卡片撤掉。
+    /// 只在有卡片进出视口时才动 CacheMode: 扫描每 150ms 一次, 已缓存的卡片不会被反复赋值。
+    /// 容器上原本已有 CacheMode(样式/别处设的)一律不碰。
+    /// </summary>
+    private void ApplyScrollCache()
+    {
+        var visible = _lastVisible;
+        for (var i = _scrollCached.Count - 1; i >= 0; i--)
+        {
+            var el = _scrollCached[i];
+            // 离开视口 / 用户开始悬停: 撤缓存, 让悬停缩放与预览继续走实时重绘。
+            if (el is FrameworkElement fe && (!visible.Contains(fe) || fe.IsMouseOver))
+            {
+                el.ClearValue(CacheModeProperty);
+                _scrollCached.RemoveAt(i);
+            }
+        }
+        foreach (var fe in visible)
+        {
+            if (fe.IsMouseOver || fe.CacheMode != null) continue;
+            var dpi = VisualTreeHelper.GetDpi(fe);
+            fe.CacheMode = new BitmapCache
+            {
+                RenderAtScale = ScrollCachePolicy.RenderAtScale(dpi.DpiScaleX, dpi.DpiScaleY),
+                SnapsToDevicePixels = false,
+            };
+            _scrollCached.Add(fe);
+        }
+
+        if (_scrollCached.Count == 0) return;
+        if (_scrollCacheTimer == null)
+        {
+            _scrollCacheTimer = new DispatcherTimer(DispatcherPriority.Background)
+            {
+                Interval = TimeSpan.FromMilliseconds(ScrollCacheCheckMs),
+            };
+            _scrollCacheTimer.Tick += OnScrollCacheTimerTick;
+        }
+        if (!_scrollCacheTimer.IsEnabled) _scrollCacheTimer.Start();
+    }
+
+    private void OnScrollCacheTimerTick(object? sender, EventArgs e)
+    {
+        // 还在滚(或者刚滚完还没到停手窗口): 下一拍再看。
+        if (ScrollCachePolicy.ShouldHold(Environment.TickCount64, _lastScrollCacheTick)) return;
+        ClearScrollCache();
+    }
+
+    /// <summary>撤掉所有由滚动期缓存挂上的 BitmapCache(幂等)。</summary>
+    private void ClearScrollCache()
+    {
+        _scrollCacheTimer?.Stop();
+        foreach (var el in _scrollCached)
+        {
+            try { el.ClearValue(CacheModeProperty); } catch { /* 元素已在别处被清理 */ }
+        }
+        _scrollCached.Clear();
     }
 
     /// <summary>最近一次滚动事件的时刻(<see cref="Environment.TickCount64"/>)。见 <see cref="RequestTrimWhenIdle"/>。</summary>
@@ -977,6 +1061,8 @@ public class CardWallPanel : Panel
         // 视口内还有空封面 ⇒ 再排一轮（恢复是异步的，本轮结束时它们还没贴上）。
         // 若这之后没有任何事件（用户不再滚动），就不会有下一轮扫描 —— 那几张会停在
         // 占位色上直到下一次心跳（1.5s）。这里主动收尾，让"滚到哪都有图"立刻成立。
+        // 滚动中的这一轮扫描刚刷新了 _lastVisible: 把新进入视口的卡片纳入位图缓存。
+        if (ScrollCachePolicy.ShouldHold(tick, _lastScrollCacheTick)) ApplyScrollCache();
         if (missingInViewport > 0) QueueCoverWindowShort();
     }
 
