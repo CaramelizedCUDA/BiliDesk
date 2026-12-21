@@ -106,6 +106,9 @@ public partial class PlayerWindow
         {
             FillBehavior = FillBehavior.Stop
         };
+        // 稳态降负: 控制栏收起后这条线是分层浮层里唯一常驻的动画。默认按显示器刷新率(用户本机 165Hz)
+        // 每帧软件重绘整条进度线; 限制到 30fps 采样后, 500ms 步进只有几像素, 肉眼观感不变。
+        Timeline.SetDesiredFrameRate(tween, BiliDesk.Helpers.UiAnimationPolicy.MiniProgressTweenFps);
         MiniProgressFillScale.BeginAnimation(ScaleTransform.ScaleXProperty, tween);
     }
 

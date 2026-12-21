@@ -800,6 +800,46 @@ public partial class PlayerWindow : FluentWindow
         _controlsHideTimer.Start();
     }
 
+    // ------------------------------------------------------------ 控制栏过渡期位图缓存
+
+    /// <summary>控制栏显隐过渡结束后撤缓存的计时器(只在过渡期间运行; 字段会被 StopAllTimers 反射统一停掉)。</summary>
+    private DispatcherTimer? _controlBarCacheTimer;
+
+    /// <summary>
+    /// 控制栏淡入淡出(180ms 透明度 + 8px 位移)期间临时给它挂 BitmapCache:
+    /// 这 180ms 里每一帧原本都要在分层浮层里软件重绘整条半透明面板、图标与文字;
+    /// 有缓存后首帧栅格化一次, 之后各帧只做位图合成(透明度/平移), 不再逐帧重跑文字与圆角。
+    /// 到期(过渡 + 40ms 余量)立即撤缓存, 静止时仍走实时渲染, 清晰度与悬停反馈不受影响。
+    /// </summary>
+    private void BeginControlBarCache()
+    {
+        if (ControlBar == null) return;
+        if (ControlBar.CacheMode == null)
+        {
+            var dpi = VisualTreeHelper.GetDpi(ControlBar);
+            ControlBar.CacheMode = new BitmapCache
+            {
+                RenderAtScale = ScrollCachePolicy.RenderAtScale(dpi.DpiScaleX, dpi.DpiScaleY),
+                SnapsToDevicePixels = false,
+            };
+        }
+        if (_controlBarCacheTimer == null)
+        {
+            _controlBarCacheTimer = new DispatcherTimer(DispatcherPriority.Background)
+            {
+                Interval = TimeSpan.FromMilliseconds(UiAnimationPolicy.ControlBarCacheHoldMs),
+            };
+            _controlBarCacheTimer.Tick += (_, _) =>
+            {
+                _controlBarCacheTimer?.Stop();
+                if (ControlBar != null) ControlBar.CacheMode = null;
+            };
+        }
+        // 连续移动鼠标反复 Show/Hide: 每次重新计时, 以最后一次过渡结束为准再撤。
+        _controlBarCacheTimer.Stop();
+        _controlBarCacheTimer.Start();
+    }
+
     private void HideControls()
     {
         // 聆听态由 ListenOverlay 接管鼠标; 控制栏已收起, 再走自动隐藏会把光标藏掉。
@@ -813,8 +853,9 @@ public partial class PlayerWindow : FluentWindow
         VideoAreaRoot.Cursor = _endPageVisible
             ? System.Windows.Input.Cursors.Arrow
             : System.Windows.Input.Cursors.None;
+        BeginControlBarCache();
         var fade = new System.Windows.Media.Animation.DoubleAnimation(1, 0,
-            TimeSpan.FromMilliseconds(180))
+            TimeSpan.FromMilliseconds(UiAnimationPolicy.ControlBarTransitionMs))
         { FillBehavior = System.Windows.Media.Animation.FillBehavior.Stop };
         ControlBar.BeginAnimation(OpacityProperty, fade);
         ControlBar.Opacity = 0;
@@ -849,6 +890,8 @@ public partial class PlayerWindow : FluentWindow
         }
         _controlsHidden = false;
         VideoAreaRoot.Cursor = System.Windows.Input.Cursors.Arrow;
+        // 滑回/淡入过渡同样在分层浮层里: 过渡期间临时缓存位图, 到期自动撤。
+        BeginControlBarCache();
         ControlBar.BeginAnimation(OpacityProperty, null);
         ControlBar.Opacity = 1;
         ControlBar.IsHitTestVisible = true;
