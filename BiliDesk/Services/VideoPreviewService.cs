@@ -439,8 +439,9 @@ public sealed class VideoPreviewService
                     }
                     QueueUiPump();
 
-                    // 最多约 30fps：预览是"看个意思"，不需要把 UI/解码线程跑满。
-                    var wait = 16 - (int)sw.ElapsedMilliseconds;
+                    // 约 30fps 上限（见 VideoPreviewPolicy.FrameIntervalMs）：预览是"看个意思"，
+                    // 不需要把后台软解/软渲染与 UI 贴图线程跑满。
+                    var wait = VideoPreviewPolicy.FrameWaitMs(sw.ElapsedMilliseconds);
                     if (wait > 0)
                     {
                         try { Thread.Sleep(wait); } catch { break; }
