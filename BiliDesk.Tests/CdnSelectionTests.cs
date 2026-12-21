@@ -272,4 +272,39 @@ public class CdnSelectionTests
             SettingsStore.Instance.BlockPcdn = oldPcdn;
         }
     }
+
+    /// <summary>
+    /// BlockPcdn=true + 手动指定: 整条流只有 PCDN 候选时也不能把 PCDN 模板换到手动目标 host
+    /// (签名与 host 绑定会 403); 应回落排序后的 PCDN 原候选, 与“全 PCDN 不盲目换 host”契约一致。
+    /// </summary>
+    [Fact]
+    public async Task 手动指定且屏蔽PCDN时全PCDN候选不换host()
+    {
+        var oldMode = SettingsStore.Instance.CdnMode;
+        var oldId = SettingsStore.Instance.CdnManualId;
+        var oldPcdn = SettingsStore.Instance.BlockPcdn;
+        SettingsStore.Instance.CdnMode = CdnSelectMode.Manual;
+        SettingsStore.Instance.CdnManualId = "cos";
+        SettingsStore.Instance.BlockPcdn = true;
+        try
+        {
+            const string tail = "/upgcxcode/17/98/1/1-1-30280.m4s?os=mcdn-x";
+            var first = "https://upos-sz-mirrorali.bilivideo.com" + tail;
+            var second = "https://upos-sz-mirrorcos.bilivideo.com" + tail;
+            // 两条都被 os=mcdn 识别为 PCDN → 无安全模板可换 host, 稳定排序后返回首条原候选。
+            Assert.Equal(first, await CdnService.Instance.SelectUrlAsync(first, new[] { first, second }));
+            Assert.Equal(first, CdnService.Instance.SelectSecondaryUrl(first, new[] { first, second }));
+
+            // 同理: 只有伪装域 + pcdn. 主机时也不换 host。
+            var pretend = "https://xy113x207x85x195xy.edge.mountaintoys.cn/upgcxcode/a.m4s?os=bcache";
+            var pcdn = "https://x.pcdn.example.com/upgcxcode/a.m4s?os=bcache";
+            Assert.Equal(pcdn, CdnService.Instance.SelectSecondaryUrl(pcdn, new[] { pcdn, pretend }));
+        }
+        finally
+        {
+            SettingsStore.Instance.CdnMode = oldMode;
+            SettingsStore.Instance.CdnManualId = oldId;
+            SettingsStore.Instance.BlockPcdn = oldPcdn;
+        }
+    }
 }

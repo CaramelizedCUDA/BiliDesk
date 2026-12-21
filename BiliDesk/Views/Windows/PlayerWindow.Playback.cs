@@ -1429,7 +1429,11 @@ public partial class PlayerWindow : FluentWindow
 
         // 起播后始终无音轨的兜底: 只对“有独立音轨地址的 DASH 双流/聆听单流”生效。
         // 地址保鲜/重取或其它重建正在飞时让位(不消耗预算): 等它落定后下一拍再判。
-        var missingEligible = outageEligible && !_urlRefreshInFlight && !_rebuildInFlight;
+        // 必须放在 AudioOutagePolicy 执行之后重新判定: 若同一拍刚因掉线启动音频恢复/重建,
+        // 这里的在途标志已经置位, 不能再消耗 MissingAudioSourcePolicy 唯一的一次预算并误报放弃。
+        var missingEligible = outageEligible && outage == AudioOutageAction.None
+                             && !_urlRefreshInFlight && !_rebuildInFlight
+                             && !_audioRecoveryInFlight && !_voutRecoveryInFlight && !_stallRecoveryInFlight;
         var missing = _missingAudioSourcePolicy.Tick(now, missingEligible, HasSeparateAudioSource(),
             trackCount, audioTrack);
         if (missing != MissingAudioAction.None)
@@ -1577,9 +1581,15 @@ public partial class PlayerWindow : FluentWindow
     /// 纯视频、durl 单流、本地合流文件(_lastAudioUrl 为空)以及直播/本地播放都不判, 避免误伤。
     /// </summary>
     private bool HasSeparateAudioSource()
-        => !_isLive && !_isLocalPlayback &&
-           !string.IsNullOrEmpty(_lastAudioUrl) &&
-           _lastAudioUrl!.StartsWith("http", StringComparison.OrdinalIgnoreCase);
+    {
+        if (_isLive) return false;
+        // 聆听态播放的是 _listenAudioUrl(可能是远程音轨单流), 即使 durl/合流短视频把
+        // _isLocalPlayback 置真、_lastAudioUrl 为空, 也仍有一条可自愈的独立音轨。
+        if (_isListenMode && !string.IsNullOrEmpty(_listenAudioUrl))
+            return _listenAudioUrl!.StartsWith("http", StringComparison.OrdinalIgnoreCase);
+        return !_isLocalPlayback && !string.IsNullOrEmpty(_lastAudioUrl) &&
+               _lastAudioUrl!.StartsWith("http", StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>音频从流地址的身份(host + path; 忽略不带语义的签名 query), 用来判断重取后是否真的换了源。</summary>
     private static string SourceIdentity(string? url)

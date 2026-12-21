@@ -15,7 +15,8 @@ namespace BiliDesk.Services;
 /// 换 host 的边界: 同一份视频的 baseUrl/backupUrl 只有 host 不同, path 与 query(含签名)一致,
 /// 所以换 host 通常有效; 但模板 host 为 `*.mcdn.bilivideo.cn` 时签名与该 host 绑死,
 /// 换成任何标准 CDN 一律 403, 因此本类永远不会拿 mcdn 主机当模板(见 IsSwappableTemplate)。
-/// 其它 host(`upos-sz-mirror*` / `estgoss` / `bcache` / `*.edge.mountaintoys.cn`)均可替换。
+/// 其它 host(`upos-sz-mirror*` / `estgoss` / `bcache`)可替换；伪装域 `*.edge.mountaintoys.cn`
+/// 实测同样与签名 host 绑定(换标准 CDN 403)，不能当模板。
 ///
 /// PCDN 有两种写法(也见 CdnOption): 域名带 `mcdn.` / `pcdn.`, 或伪装域名
 /// `*.edge.mountaintoys.cn` —— 伪装域的 os 参数可以是 mcdn / coso1bv / bcache 等,
@@ -114,14 +115,17 @@ public sealed class CdnService
 
     /// <summary>
     /// 从池子里挑一个**可换模板**, 换成指定 host。
-    /// 找不到可换模板(全是 mcdn)时返回 null —— 那种情况换 host 必 403(见类注释)。
+    /// 找不到可换模板(全是 mcdn/伪装域)时返回 null —— 那种情况换 host 必 403(见类注释)。
+    /// BlockPcdn=true 且池中只有 PCDN 候选时绝不换 host(由调用方回落 pool[0])。
     /// </summary>
     private static string? TryBuildSwapped(List<string> pool, string targetHost)
     {
-        // 优先拿非 PCDN 的候选当模板: 伪装域(`*.edge.mountaintoys.cn`)的签名与 host 绑定,
-        // 拿它换 host 会 403; 候选池不过滤时(BlockPcdn=false)它仍可能排在第一位。
-        var template = pool.FirstOrDefault(u => IsSwappableTemplate(u) && !IsPcdn(u))
-                       ?? pool.FirstOrDefault(IsSwappableTemplate);
+        // 优先拿非 PCDN 的候选当模板: 伪装域(`*.edge.mountaintoys.cn`)/mcdn 的签名与 host 绑定,
+        // 拿它换 host 会 403。BlockPcdn=true 时池里若有 PCDN 只是因为全都是 PCDN(兜底排序),
+        // 此时不能把 PCDN 模板换到手动目标 host —— 直接不换, 由调用方回落到 pool[0]。
+        var template = pool.FirstOrDefault(u => IsSwappableTemplate(u) && !IsPcdn(u));
+        if (template == null && !SettingsStore.Instance.BlockPcdn)
+            template = pool.FirstOrDefault(IsSwappableTemplate);
         return template == null ? null : ReplaceHost(template, targetHost);
     }
 
