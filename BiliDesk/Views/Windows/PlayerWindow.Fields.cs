@@ -444,6 +444,16 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>本片是否已经提示过"音频掉线自动恢复放弃"(只弹一次, 别每拍刷 Toast)</summary>
     private bool _audioOutageGiveUpToasted;
 
+    /// <summary>“起播后始终无音轨”自愈时的遮罩文案(与掉线重建的“音频卡顿”区分开, 便于日志与收尾判断)</summary>
+    private const string MissingAudioRecoveringText = "正在重新获取音轨…";
+
+    /// <summary>
+    /// “DASH 双流起播后始终没有音轨”的兜底状态机(纯逻辑见 Services/MissingAudioSourcePolicy.cs)。
+    /// 与 _audioOutagePolicy 互补: 后者管“曾有过音频、后来掉线”，本策略管“从一开始就没音轨”
+    /// (audio-files 从流地址不可达时 mpv 只剩视频轨)。换片时在 ResetForNewMedia 里 Reset。
+    /// </summary>
+    private readonly MissingAudioSourcePolicy _missingAudioSourcePolicy = new();
+
     /// <summary>
     /// seek 静音"该恢复却没恢复"的持续计时(TickCount64; -1 = 没有)。见 EnforceSeekMuteRecovery:
     /// 任何漏调 ClearSeekWatchdog 的路径都会把音量永久钉在 0, 表现正是"画面正常但没声、调音量无效"。

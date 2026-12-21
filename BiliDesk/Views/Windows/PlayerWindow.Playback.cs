@@ -1426,6 +1426,14 @@ public partial class PlayerWindow : FluentWindow
         var outage = _audioOutagePolicy.Tick(now, outageEligible, trackCount, audioTrack, nativeVolume);
         if (outage != AudioOutageAction.None)
             ExecuteAudioOutageAction(outage, trackCount, audioTrack, nativeVolume);
+
+        // 起播后始终无音轨的兜底: 只对“有独立音轨地址的 DASH 双流/聆听单流”生效。
+        // 地址保鲜/重取或其它重建正在飞时让位(不消耗预算): 等它落定后下一拍再判。
+        var missingEligible = outageEligible && !_urlRefreshInFlight && !_rebuildInFlight;
+        var missing = _missingAudioSourcePolicy.Tick(now, missingEligible, HasSeparateAudioSource(),
+            trackCount, audioTrack);
+        if (missing != MissingAudioAction.None)
+            ExecuteMissingAudioSourceAction(missing, trackCount, audioTrack);
     }
 
     /// <summary>执行"aout/音轨掉线"兜底给出的动作(issue #150)。</summary>
@@ -1558,6 +1566,102 @@ public partial class PlayerWindow : FluentWindow
         }
         finally
         {
+            _audioRecoveryInFlight = false;
+        }
+    }
+
+    // ------------------------------------------------------------ 起播无音轨自愈
+
+    /// <summary>
+    /// 本片是否有独立音轨地址(DASH 双流 / 聆听音轨): 这是“起播无音轨”兜底的前提。
+    /// 纯视频、durl 单流、本地合流文件(_lastAudioUrl 为空)以及直播/本地播放都不判, 避免误伤。
+    /// </summary>
+    private bool HasSeparateAudioSource()
+        => !_isLive && !_isLocalPlayback &&
+           !string.IsNullOrEmpty(_lastAudioUrl) &&
+           _lastAudioUrl!.StartsWith("http", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>音频从流地址的身份(host + path; 忽略不带语义的签名 query), 用来判断重取后是否真的换了源。</summary>
+    private static string SourceIdentity(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return "";
+        try
+        {
+            var uri = new Uri(url!);
+            return uri.Host.ToLowerInvariant() + uri.AbsolutePath;
+        }
+        catch { return url!; }
+    }
+
+    /// <summary>执行“起播后始终没有音轨”兜底给出的动作(判定见 <see cref="MissingAudioSourcePolicy"/>)。</summary>
+    private void ExecuteMissingAudioSourceAction(MissingAudioAction action, int trackCount, int audioTrack)
+    {
+        switch (action)
+        {
+            case MissingAudioAction.RefreshSource:
+                WritePlayerDebug(
+                    $"[AudioSource] DASH 音轨始终缺失(tracks={trackCount} aid={audioTrack} audioHost={HostOf(_lastAudioUrl)}) " +
+                    $"→ 重新取流并重建(第{_missingAudioSourcePolicy.Recoveries}次)\n");
+                DiagnosticsState.Note("起播无音轨自愈: 重新取流并重建");
+                _ = RecoverFromMissingAudioAsync();
+                break;
+
+            case MissingAudioAction.GiveUp:
+                WritePlayerDebug(
+                    $"[AudioSource] 重建后仍无音轨, 停止自动重试 audioHost={HostOf(_lastAudioUrl)}\n");
+                DiagnosticsState.Note("起播无音轨自愈放弃");
+                Svc.Toast.Show("该视频暂时无法加载音轨，可尝试重新打开或切换清晰度");
+                break;
+        }
+    }
+
+    /// <summary>
+    /// 起播后始终没有音轨(且本片有 DASH 独立音轨地址)的兜底: 无条件重取一次 playurl, 拿到新音轨地址后
+    /// 重建 input 并从当前位置接上。与 <see cref="RecoverFromAudioAsync"/> 同一套在途闸( _audioRecoveryInFlight )
+    /// 和重建路径; 预算只有一次(见 MissingAudioSourcePolicy.MaxRecoveries), 不会循环。
+    ///
+    /// 为什么要“先比地址再决定重建”: 若接口仍把音频指到同一个节点的同一路径(只是换了签名),
+    /// 重建同一条坏从流只会再等一次上游超时, 仍是无声; 这种直接收手提示, 不空转。
+    /// </summary>
+    private async Task RecoverFromMissingAudioAsync()
+    {
+        if (_closing || _mpv == null || _audioRecoveryInFlight
+            || _voutRecoveryInFlight || _stallRecoveryInFlight || _rebuildInFlight) return;
+        var gen = _loadGen;
+        _audioRecoveryInFlight = true;
+        try
+        {
+            var oldAudio = _lastAudioUrl;
+            var oldKey = SourceIdentity(oldAudio);
+            ShowLoading(MissingAudioRecoveringText);
+            // 这里不能等 ShouldRefreshUrlBeforeRebuild(只在快过期时才换): 音频从流地址坏了就必须立刻重取。
+            await RefreshPlayUrlAsync();
+            if (_closing || gen != _loadGen || _switchingQuality || _isSeeking || _pendingSeekMs >= 0) return;
+            var newAudio = _lastAudioUrl;
+            if (string.Equals(SourceIdentity(newAudio), oldKey, StringComparison.OrdinalIgnoreCase))
+            {
+                // 重取失败或仍指向同一节点的同一路径: 重建坏从流只会再次无声, 直接收手并提示一次。
+                _missingAudioSourcePolicy.NoteRefreshIneffective();
+                HideLoading();
+                WritePlayerDebug(
+                    $"[AudioSource] 重取后音轨地址未变或取流失败(audioHost={HostOf(newAudio)}) → 放弃自动重建\n");
+                DiagnosticsState.Note("起播无音轨自愈放弃: 音轨地址未变");
+                Svc.Toast.Show("该视频暂时无法加载音轨，可尝试重新打开或切换清晰度");
+                return;
+            }
+            var resume = _lastKnownMs > 0 ? _lastKnownMs : 0;
+            WritePlayerDebug(
+                $"[AudioSource] 音轨地址已更换({HostOf(oldAudio)} → {HostOf(newAudio)}) → 重建 input 从 {resume}ms 接上\n");
+            _missingAudioSourcePolicy.NoteRebuilt(Environment.TickCount64);
+            await RebuildMediaAndSeek(resume, loadingText: MissingAudioRecoveringText, retryOnFailure: true);
+        }
+        catch (Exception ex)
+        {
+            WritePlayerDebug($"[AudioSource] 自愈异常: {ex.Message}\n");
+        }
+        finally
+        {
+            _lastAudioSampleAt = -1;   // 新 input / 放弃后下一拍立即重新采样
             _audioRecoveryInFlight = false;
         }
     }

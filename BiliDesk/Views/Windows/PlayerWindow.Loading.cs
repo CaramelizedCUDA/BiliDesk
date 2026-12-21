@@ -1208,6 +1208,8 @@ public partial class PlayerWindow : FluentWindow
         // 音频掉线兜底(issue #150): 状态机/放弃提示/seek 静音计时同属"这一片"。
         _audioOutagePolicy.Reset();
         _audioOutageGiveUpToasted = false;
+        // “起播后始终没有音轨”的兜底预算/宽限期同属"这一片"(见 MissingAudioSourcePolicy)。
+        _missingAudioSourcePolicy.Reset();
         _seekMuteStuckSince = -1;
         // 播放期内存回收节流: 换片重新计, 否则新片要等上一片的冷却。
         _lastPlaybackTrimCheck = 0;
