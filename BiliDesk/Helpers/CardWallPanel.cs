@@ -748,12 +748,10 @@ public class CardWallPanel : Panel
         foreach (var fe in visible)
         {
             if (fe.IsMouseOver || fe.CacheMode != null) continue;
-            var dpi = VisualTreeHelper.GetDpi(fe);
-            fe.CacheMode = new BitmapCache
-            {
-                RenderAtScale = ScrollCachePolicy.RenderAtScale(dpi.DpiScaleX, dpi.DpiScaleY),
-                SnapsToDevicePixels = false,
-            };
+            // 还在等封面解码/淡入的卡片不进缓存: 位图未到就缓存等于把占位色固化下来,
+            // 淡入动画也会每帧逼着缓存重建。等封面贴好(或后面显式通知)后的下一轮扫描再纳入。
+            if (HasMissingCover(fe)) continue;
+            AttachScrollCache(fe);
             _scrollCached.Add(fe);
         }
 
@@ -774,6 +772,48 @@ public class CardWallPanel : Panel
         // 还在滚(或者刚滚完还没到停手窗口): 下一拍再看。
         if (ScrollCachePolicy.ShouldHold(Environment.TickCount64, _lastScrollCacheTick)) return;
         ClearScrollCache();
+    }
+
+    /// <summary>按元素当前 DPI 给它挂一份新的位图缓存(调用方负责记入 _scrollCached)。</summary>
+    private static void AttachScrollCache(FrameworkElement fe)
+    {
+        var dpi = VisualTreeHelper.GetDpi(fe);
+        fe.CacheMode = new BitmapCache
+        {
+            RenderAtScale = ScrollCachePolicy.RenderAtScale(dpi.DpiScaleX, dpi.DpiScaleY),
+            SnapsToDevicePixels = false,
+        };
+    }
+
+    /// <summary>
+    /// 封面刚被异步贴上/放掉: 若它所在的卡片此刻正被滚动期位图缓存覆盖, 立刻把那一张卡的缓存重挂一遍。
+    ///
+    /// WPF 在可视内容变化时会自行让 BitmapCache 失效, 这里再显式重建一次作为防线:
+    /// 新进视口时还在解码的封面异步回来(或离屏释放回到占位色)后, 绝不让缓存停在旧图/占位色上。
+    /// 只在滚动缓存生效期间做(平时 _scrollCached 为空, 直接返回, 零开销)。
+    /// </summary>
+    internal void InvalidateScrollCacheFor(DependencyObject coverBorder)
+    {
+        if (_scrollCached.Count == 0) return;
+        try
+        {
+            DependencyObject? cur = coverBorder;
+            while (cur != null)
+            {
+                if (cur is FrameworkElement fe && _scrollCached.Contains(fe))
+                {
+                    // 先置空再挂新实例: 丢弃旧缓存位图, 下一帧按当前(新)内容重建。
+                    fe.CacheMode = null;
+                    AttachScrollCache(fe);
+                    return;
+                }
+                cur = VisualTreeHelper.GetParent(cur);
+            }
+        }
+        catch
+        {
+            // 可视树正在拆/重建: 下一轮扫描会收敛, 不影响正确性。
+        }
     }
 
     /// <summary>撤掉所有由滚动期缓存挂上的 BitmapCache(幂等)。</summary>

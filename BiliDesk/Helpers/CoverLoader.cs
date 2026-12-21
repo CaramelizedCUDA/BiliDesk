@@ -937,6 +937,24 @@ public static class Cover
             // 淡入动画可能还挂着: 清掉, 免得恢复时被旧的动画值接管
             border.BeginAnimation(UIElement.OpacityProperty, null);
             border.Opacity = 1.0;
+            NotifyScrollCacheCoverChanged(border);
+        }
+    }
+
+    /// <summary>
+    /// 卡片墙滚动期位图缓存的防线: 封面异步贴上或放回占位色后, 让所在容器的缓存重建
+    /// (见 CardWallPanel.InvalidateScrollCacheFor)。不在卡片墙/不在滚动缓存中时是空操作。
+    /// </summary>
+    private static void NotifyScrollCacheCoverChanged(Border border)
+    {
+        try
+        {
+            var wall = VisualTreeUtil.FindAncestor<CardWallPanel>(border);
+            if (wall != null) wall.InvalidateScrollCacheFor(border);
+        }
+        catch
+        {
+            // 元素正在换父/卸载: 没有缓存需要重建
         }
     }
 
@@ -1344,6 +1362,9 @@ public static class Cover
                 if (nextW > requestedWidth && NeedsRedecode(border.ActualWidth * dpiNow, img.PixelWidth))
                     _ = LoadAsync(border, url);
             }
+
+            // 封面内容刚换过: 若所在卡片正被滚动期位图缓存覆盖, 让那一张卡的缓存重建。
+            NotifyScrollCacheCoverChanged(border);
         }
 
         Apply();
