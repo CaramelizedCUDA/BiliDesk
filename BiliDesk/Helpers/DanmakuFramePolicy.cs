@@ -41,6 +41,39 @@ public static class DanmakuFramePolicy
         => Math.Abs(next - current) > OpacityEpsilon;
 
     /// <summary>
+    /// 把滚动弹幕的横坐标对齐到**物理整像素**(DIP 坐标 ÷ 1/DPI 缩放)。
+    ///
+    /// 为什么逐帧要花这一步: 每条弹幕挂着 <c>BitmapCache</c>, 缓存位图是按物理像素 1:1
+    /// 烘焙的。位置落在半像素上时, 分层浮层窗口的软件合成器每帧都要对整张缓存位图做
+    /// 双线性重采样(既费 CPU, 又把描边字重新插值得发虚)。对齐后平移量是整数物理像素,
+    /// 配合 <c>NearestNeighbor</c> 直接走整像素拷贝, 不再逐帧插值。
+    ///
+    /// 对齐粒度必须按 DPI 算: 150% 缩放屏上 1 DIP = 1.5 物理像素, 只对 DIP 取整仍有一半
+    /// 的帧落在半像素上。误差上限是半个物理像素(肉眼不可见), 且速度不变 —— 只是把
+    /// 连续位移取整成等距的整像素步进。
+    /// </summary>
+    /// <param name="dip">要写入的横坐标(DIP)。</param>
+    /// <param name="dpiScale">屏幕 DPI 缩放(物理像素/DIP), 必须 &gt; 0; 非法值原样返回。</param>
+    public static double SnapToPhysicalPixel(double dip, double dpiScale)
+    {
+        if (dpiScale <= 0 || double.IsNaN(dpiScale) || double.IsInfinity(dpiScale)) return dip;
+        if (double.IsNaN(dip) || double.IsInfinity(dip)) return dip;
+        return Math.Round(dip * dpiScale, MidpointRounding.AwayFromZero) / dpiScale;
+    }
+
+    /// <summary>
+    /// 逐帧推进器(CompositionTarget.Rendering)此刻该不该挂着。
+    ///
+    /// 只在“有弹幕在飞 且 弹幕时钟在走 且 窗口没在关闭”时才需要每帧回调:
+    ///   · 暂停/缓冲时时钟冻结, 位置不会变, 挂着只是每帧白跑一趟;
+    ///   · 全部弹幕都已离场时同理;
+    /// 不该挂的时候解绑, 条件恢复时由时钟恢复/新弹幕上屏的路径重新挂上(见 StartDanmakuClock)。
+    /// 这是纯函数, 可单测。
+    /// </summary>
+    public static bool ShouldRunRenderLoop(bool hasFlying, bool clockRunning, bool closing)
+        => hasFlying && clockRunning && !closing;
+
+    /// <summary>
     /// 一条在飞弹幕这一帧要做什么(纯函数: 不碰实例状态)。
     /// </summary>
     public enum FrameAction

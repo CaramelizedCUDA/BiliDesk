@@ -1547,6 +1547,9 @@ public partial class PlayerWindow : FluentWindow
         // 弹幕文字效果同理是用户偏好: 换片必须保持,
         // 清了就等于"换个视频弹幕又变回默认的描边"。
         nameof(_danmakuTextEffect),
+        // 浮层窗口当前的 DPI 缩放缓存(逐帧位移对齐物理像素用): 窗口级显示态, 换片不清,
+        // 新弹幕上屏时会按实际 DPI 重新刷新。
+        nameof(_danmakuPixelScale),
         nameof(_teardownDone),       // 拆解只做一次
         nameof(_runtimeRegistered),  // 注册计数, 生命周期是窗口而非片源
         // libmpv 引擎的窗口级状态(见 PlayerWindow.Mpv.cs): 创建标记/事件节流游标都是窗口生命周期,

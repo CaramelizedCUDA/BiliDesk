@@ -1,3 +1,4 @@
+using System;
 using BiliDesk.Helpers;
 using Xunit;
 
@@ -90,5 +91,59 @@ public class DanmakuFramePolicyTests
         // 位置阈值 < 0.1px, 不透明度阈值 < 0.01 —— 跳过写入不可能被察觉。
         Assert.True(DanmakuFramePolicy.PositionEpsilon < 0.1);
         Assert.True(DanmakuFramePolicy.OpacityEpsilon < 0.01);
+    }
+
+    [Fact]
+    public void 物理像素对齐_DPI100_就是四舍五入到整像素()
+    {
+        Assert.Equal(100, DanmakuFramePolicy.SnapToPhysicalPixel(100.4, 1.0), 9);
+        Assert.Equal(101, DanmakuFramePolicy.SnapToPhysicalPixel(100.6, 1.0), 9);
+        Assert.Equal(-2, DanmakuFramePolicy.SnapToPhysicalPixel(-2.4, 1.0), 9);
+        // 负半值远离零取整, 与正半值对称。
+        Assert.Equal(-3, DanmakuFramePolicy.SnapToPhysicalPixel(-2.5, 1.0), 9);
+    }
+
+    [Fact]
+    public void 物理像素对齐_DPI150_落点是整数物理像素且误差不超过半个()
+    {
+        // 150% 缩放屏: 1 DIP = 1.5 物理像素, 只对 DIP 取整仍会有一半的帧落在半像素上。
+        const double scale = 1.5;
+        foreach (var raw in new[] { 0.0, 13.37, 99.71, 333.333, 1279.999, -0.25, -17.8 })
+        {
+            var snapped = DanmakuFramePolicy.SnapToPhysicalPixel(raw, scale);
+            var physical = snapped * scale;
+            Assert.True(Math.Abs(physical - Math.Round(physical)) < 1e-9, $"{raw} → {snapped} 未落在物理整像素上");
+            Assert.True(Math.Abs(snapped - raw) <= 0.5 / scale + 1e-9, $"{raw} → {snapped} 偏离超过半个物理像素");
+        }
+    }
+
+    [Fact]
+    public void 物理像素对齐_非法DPI原样返回()
+    {
+        Assert.Equal(42.25, DanmakuFramePolicy.SnapToPhysicalPixel(42.25, 0));
+        Assert.Equal(42.25, DanmakuFramePolicy.SnapToPhysicalPixel(42.25, -1.5));
+        Assert.Equal(42.25, DanmakuFramePolicy.SnapToPhysicalPixel(42.25, double.NaN));
+        Assert.Equal(42.25, DanmakuFramePolicy.SnapToPhysicalPixel(42.25, double.PositiveInfinity));
+    }
+
+    [Fact]
+    public void 物理像素对齐后_前进一个物理像素仍会被写入()
+    {
+        // 对齐只是取整, 不能让 ShouldWritePosition 把真实位移吃掉:
+        // DPI150 下相邻两个落点差 1/1.5 ≈ 0.667px, 远大于 0.01px 阈值。
+        const double scale = 1.5;
+        var a = DanmakuFramePolicy.SnapToPhysicalPixel(200.0, scale);
+        var b = DanmakuFramePolicy.SnapToPhysicalPixel(200.0 - 1.0 / scale, scale);
+        Assert.True(DanmakuFramePolicy.ShouldWritePosition(a, b));
+    }
+
+    [Fact]
+    public void 暂停时逐帧推进器应解绑_恢复且有弹幕时再挂()
+    {
+        // 暂停/缓冲冻结时不再每帧空跑; 全部离场或窗口关闭时同样不挂。
+        Assert.False(DanmakuFramePolicy.ShouldRunRenderLoop(hasFlying: true, clockRunning: false, closing: false));
+        Assert.True(DanmakuFramePolicy.ShouldRunRenderLoop(hasFlying: true, clockRunning: true, closing: false));
+        Assert.False(DanmakuFramePolicy.ShouldRunRenderLoop(hasFlying: false, clockRunning: true, closing: false));
+        Assert.False(DanmakuFramePolicy.ShouldRunRenderLoop(hasFlying: true, clockRunning: true, closing: true));
     }
 }

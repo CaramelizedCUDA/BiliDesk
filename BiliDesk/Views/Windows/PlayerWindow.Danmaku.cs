@@ -998,6 +998,9 @@ public partial class PlayerWindow : FluentWindow
     private double _danmakuFontSize = DefaultFontSize();     // 当前实际字号
     private double _danmakuOpacity = 0.8;                    // 基线不透明度 0~1
     private int _danmakuSpeedLevel = 2;                      // 速度档位
+    // 当前浮层窗口的 DPI 缩放(物理像素/DIP): 逐帧位移按它对齐到物理整像素(见 DanmakuFramePolicy.SnapToPhysicalPixel)。
+    // 每次上屏时顺带刷新(跨屏拖动后新弹幕会用新值); 逐帧路径只读这个缓存字段, 不查可视树。
+    private double _danmakuPixelScale = 1.0;
     private double _danmakuScrollSeconds = Helpers.DanmakuMotion.ScrollSeconds(2);  // 滚动横穿时长
     private double _danmakuFixedSeconds = Helpers.DanmakuMotion.FixedSeconds(2);    // 固定停留时长
 
@@ -1161,6 +1164,8 @@ public partial class PlayerWindow : FluentWindow
         var rate = EngineRate;
         _dmClockRate = rate > 0 ? rate : 1.0;
         _dmClockRunning = true;
+        // 若之前在暂停态解绑过逐帧推进器(见 OnDanmakuRendering), 校准把时钟重新立起来后要挂回去。
+        EnsureDanmakuRenderLoop();
     }
 
     /// <summary>
@@ -1191,6 +1196,7 @@ public partial class PlayerWindow : FluentWindow
         // SetDanmakuClockRunning 在"本来就在走"时会早退, 这里兜一次底,
         // 保证上屏条件里的 _dmClockRunning 一定为真。
         _dmClockRunning = true;
+        EnsureDanmakuRenderLoop();
     }
 
     /// <summary>
@@ -1213,6 +1219,9 @@ public partial class PlayerWindow : FluentWindow
         _dmClockMedia = DanmakuClock();
         _dmClockStamp = _dmWatch.ElapsedMilliseconds;
         _dmClockRunning = running;
+        // 暂停时时钟冻结, OnDanmakuRendering 会把自己从 CompositionTarget.Rendering 解绑;
+        // 恢复时必须重新挂上, 否则在飞的弹幕会停在原地一动不动。
+        if (running) EnsureDanmakuRenderLoop();
     }
 
     /// <summary>
@@ -1770,7 +1779,11 @@ public partial class PlayerWindow : FluentWindow
         try { dpiScale = VisualTreeHelper.GetDpi(DanmakuCanvas).DpiScaleX; }
         catch { /* 还没挂进可视树(极罕见): 按 1.0 缓存 */ }
         if (dpiScale <= 0 || double.IsNaN(dpiScale) || double.IsInfinity(dpiScale)) dpiScale = 1.0;
-        border.CacheMode = new BitmapCache(dpiScale);
+        _danmakuPixelScale = dpiScale;
+        border.CacheMode = new BitmapCache(dpiScale) { SnapsToDevicePixels = true };
+        // 平移已对齐物理整像素(见 OnDanmakuRendering): 用最近邻直接拷贝缓存位图,
+        // 不再让软件合成器每帧对整张位图做双线性重采样(既省 CPU, 描边也不被插值发虚)。
+        RenderOptions.SetBitmapScalingMode(border, BitmapScalingMode.NearestNeighbor);
 
         if (mine)
         {
@@ -1928,7 +1941,8 @@ public partial class PlayerWindow : FluentWindow
 
         var canvasWidth = DanmakuCanvas.ActualWidth;
         // 预置到"刚好在画面右侧外", 第一帧就是进场位置(下方每帧会立刻覆盖成精确值)
-        var translate = new TranslateTransform(canvasWidth, 0);
+        var startX = Helpers.DanmakuFramePolicy.SnapToPhysicalPixel(canvasWidth, _danmakuPixelScale);
+        var translate = new TranslateTransform(startX, 0);
         border.RenderTransform = translate;
 
         TrackFlying(new FlyingDanmaku
@@ -1971,7 +1985,9 @@ public partial class PlayerWindow : FluentWindow
         // 横向不需要位移, 但 TranslateTransform 仍要挂一个: 逐帧代码按同一套逻辑处理两种弹幕
         var translate = new TranslateTransform(0, 0);
         border.RenderTransform = translate;
-        border.Opacity = 1;
+        // 直接按用户基线不透明度上屏; 淡出阶段由逐帧代码在这个基线上乘淡出系数。
+        // (原来写死 1: 首帧会先全不透明闪一下再被改成基线值, 还白触发一次属性重写。)
+        border.Opacity = _danmakuOpacity;
 
         TrackFlying(new FlyingDanmaku
         {
@@ -2006,6 +2022,12 @@ public partial class PlayerWindow : FluentWindow
         CompositionTarget.Rendering -= OnDanmakuRendering;
     }
 
+    /// <summary>时钟在走且还有在飞弹幕时, 确保逐帧推进器挂上(幂等; 暂停解绑后的恢复入口)。</summary>
+    private void EnsureDanmakuRenderLoop()
+    {
+        if (_flying.Count > 0 && _dmClockRunning && !_closing) StartDanmakuClock();
+    }
+
     /// <summary>
     /// 逐帧推进所有在飞的弹幕。
     ///
@@ -2016,19 +2038,15 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void OnDanmakuRendering(object? sender, EventArgs e)
     {
-        if (_flying.Count == 0)
+        if (!Helpers.DanmakuFramePolicy.ShouldRunRenderLoop(_flying.Count > 0, _dmClockRunning, _closing))
         {
-            // 一条都没在飞就没必要继续挂在渲染回调上(它每帧都会被调, 空转也是成本)
+            // 一条都没在飞 / 时钟冻结(暂停、缓冲) / 窗口关闭: 都没必要继续挂在渲染回调上。
+            // 暂停时直接解绑而不是每帧空跑一趟; 恢复由 SetDanmakuClockRunning / CalibrateDanmakuClock
+            // 重新挂上(见 EnsureDanmakuRenderLoop), 不会漏帧。
+            // 冻结期间不动 _flying: 恢复时从"冻结处"续跑, 弹幕位置连续, 不会跳。
             StopDanmakuClock();
             return;
         }
-        if (_closing) return;
-
-        // 时钟冻结(暂停/缓冲)时位置不会变, 没必要每帧遍历几十条去重算 ——
-        // 而且这里每帧都在跑, 空转的成本会直接落在 UI 线程上。
-        // 只冻结就返回, 不动 _flying: 恢复播放时 SetDanmakuClockRunning 会从
-        // "冻结处"续跑, 弹幕位置连续, 不会跳。
-        if (!_dmClockRunning) return;
 
         // 只读一次本地 Stopwatch, 一次原生调用都不做(见 _dmWatch 那段说明)
         var now = DanmakuClock();
@@ -2059,6 +2077,10 @@ public partial class PlayerWindow : FluentWindow
             else
             {
                 var x = Helpers.DanmakuMotion.RollingX(canvasWidth, f.Width, elapsed, f.TotalSeconds);
+                // 对齐到物理整像素: 缓存位图按物理像素 1:1 烘焙, 位置落在半像素上会让软件合成器
+                // 每帧对整张位图做双线性重采样(既费 CPU 又把描边插值发虚)。速度不变,
+                // 只是把连续位移量化成等距的整像素步进; 误差上限半个物理像素。
+                x = Helpers.DanmakuFramePolicy.SnapToPhysicalPixel(x, _danmakuPixelScale);
                 if (Helpers.DanmakuFramePolicy.ShouldWritePosition(f.Translate.X, x))
                     f.Translate.X = x;
             }
@@ -2208,16 +2230,23 @@ public partial class PlayerWindow : FluentWindow
         _danmakuTextEffect = nextEffect;
         _danmakuFont = nextFamily;
 
-        // 不透明度不需要清屏: 基线字段改完, 在飞的弹幕在下一帧自然按新基线渲染
-        // (固定弹幕的 Opacity 每帧被"基线 × 淡出系数"覆写, 所以只改基线就够)。
-
+        // 不透明度不需要清屏: 基线字段改完, 固定弹幕的 Opacity 会在下一帧按"基线 × 淡出系数"重新写入;
+        // 而滚动弹幕的 Opacity 只在 AddDanmaku 设一次, 不会自己跟着基线走 ——
+        // 所以这里就地同步在飞的滚动弹幕, 拖不透明度滑杆时屏幕上所有弹幕都立刻跟手, 又不必清屏闪烁。
         if (fontChanged || speedChanged || pillChanged || effectChanged || familyChanged)
         {
             // 布局变了, 在飞的那些按旧尺寸/旧速度继续飞会突然错位, 一并清掉
             ResetLanes();
             DanmakuCanvas.Children.Clear();
             _flying.Clear();
-            if (_danmakuOn) StartDanmakuClock();
+        }
+        else if (opacityChanged && _flying.Count > 0)
+        {
+            foreach (var f in _flying)
+            {
+                if (f.IsFixed) continue; // 固定弹幕下一帧由 OnDanmakuRendering 按新基线 × 淡出系数重算
+                f.Element.Opacity = nextOpacity;
+            }
         }
     }
 
