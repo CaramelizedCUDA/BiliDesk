@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -267,24 +268,38 @@ internal sealed class PlaybackCacheEntry : IDisposable
                 var status = isPartial ? 206 : 200;
                 var headers = new List<(string, string)> { ("Accept-Ranges", "bytes") };
                 if (!string.IsNullOrEmpty(_contentType)) headers.Add(("Content-Type", _contentType!));
-                // 206 只转发请求范围内的数据(上游可能给得更多/更少); 200 是上游忽略 Range 的整段响应,
-                // 长度与内容都以整段为准, 不能按客户端请求区间截断后仍声称整段 Content-Length。
-                long? copyEnd = isPartial ? endExclusive : null;
-                var contentRange = resp.Content.Headers.ContentRange;
-                if (isPartial && contentRange != null && contentRange.HasRange && contentRange.From.HasValue)
+                // 206 必须是上游对同一区间起点的真实分段响应: 起点不一致/缺失 Content-Range/空区间
+                // 都在写响应头前判失败(502), 绝不能把偏移的字节当成客户端请求的区间转发或写缓存。
+                // 200 是上游忽略 Range 返回的整段内容(只有 start==0 走到这里): 长度以整段为准。
+                long? copyEnd = null;
+                if (isPartial)
                 {
-                    headers.Add(("Content-Range", contentRange.ToString()));
-                    var delta = contentRange.From.Value - start;   // 正常为 0; 非 0 时以响应头起点为准并整体平移上限
-                    if (delta != 0)
+                    var contentRange = resp.Content.Headers.ContentRange;
+                    if (contentRange is not { HasRange: true, From: { } from, To: { } to }
+                        || from != start || to < start)
                     {
-                        start = contentRange.From.Value;
-                        if (copyEnd.HasValue) copyEnd += delta;
+                        await PlaybackCacheService.WriteSimpleAsync(stream, 502, "Bad Gateway").ConfigureAwait(false);
+                        return;
                     }
+                    // To 是闭区间末尾; 用 +1 变半开区间时防 long.MaxValue 溢出。
+                    var upstreamEnd = to == long.MaxValue ? long.MaxValue : to + 1;
+                    var forwardEnd = endExclusive.HasValue ? Math.Min(endExclusive.Value, upstreamEnd) : upstreamEnd;
+                    if (forwardEnd <= start)
+                    {
+                        await PlaybackCacheService.WriteSimpleAsync(stream, 502, "Bad Gateway").ConfigureAwait(false);
+                        return;
+                    }
+                    copyEnd = forwardEnd;
+                    // 只按实际转发范围声明 Content-Range/Content-Length(上游可能多给或少给);
+                    // 总长未知(Content-Range 的 total 为 *)时原样用 *, 不能拿分段长度冒充总长。
+                    var totalSuffix = contentRange.HasLength && contentRange.Length is { } totalLen
+                        ? totalLen.ToString(CultureInfo.InvariantCulture) : "*";
+                    headers.Add(("Content-Range", $"bytes {start}-{forwardEnd - 1}/{totalSuffix}"));
+                    headers.Add(("Content-Length", (forwardEnd - start).ToString(CultureInfo.InvariantCulture)));
                 }
-                if (resp.Content.Headers.ContentLength is long length)
+                else if (resp.Content.Headers.ContentLength is long length)
                 {
-                    if (copyEnd.HasValue && copyEnd.Value - start < length) length = copyEnd.Value - start;
-                    headers.Add(("Content-Length", length.ToString()));
+                    headers.Add(("Content-Length", length.ToString(CultureInfo.InvariantCulture)));
                 }
 
                 await WriteHeaderAsync(stream, status, status == 206 ? "Partial Content" : "OK", headers)
@@ -459,8 +474,21 @@ internal sealed class PlaybackCacheEntry : IDisposable
         {
             long t = 0;
             var cr = resp.Content.Headers.ContentRange;
-            if (cr is { HasLength: true, Length: { } len }) t = len;
-            else if (resp.Content.Headers.ContentLength is { } cl) t = cl;
+            if (resp.StatusCode == HttpStatusCode.PartialContent)
+            {
+                // 206 的 Content-Length 只是这一段分片的长度, 不能拿来当总长;
+                // 只有 Content-Range 明确给出总长(bytes a-b/total)时才能学。
+                if (cr is { HasLength: true, Length: { } len }) t = len;
+            }
+            else if (resp.StatusCode == HttpStatusCode.OK)
+            {
+                // 仅完整的 200 整段响应, Content-Length 才是总长。
+                if (resp.Content.Headers.ContentLength is { } cl) t = cl;
+            }
+            else if (resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
+            {
+                if (cr is { HasLength: true, Length: { } len }) t = len;
+            }
             if (t > 0) Interlocked.Exchange(ref _total, t);
         }
         _contentType ??= resp.Content.Headers.ContentType?.ToString();
