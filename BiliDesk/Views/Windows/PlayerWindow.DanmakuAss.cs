@@ -55,6 +55,8 @@ public partial class PlayerWindow
         public double HitScale = 1.0;
         public double HitOffsetX;
         public double HitOffsetY;
+        /// <summary>上次核对轨道存活的时刻(TickCount64): seek/恢复会频繁触发 PLAYBACK_RESTART, 1.5s 内不重复读 track-list。</summary>
+        public long LastTrackCheckTick;
     }
 
     private DanmakuAssState _danmakuAss = new();
@@ -341,7 +343,14 @@ public partial class PlayerWindow
         if (_closing || _isLive || _isListenMode) return;
         if (!CanUseDanmakuAss(out _)) return;
         // 已挂且同片: 再核对轨道真的还在(同片重载媒体/退出聆听后旧轨已被 mpv 卸载, 必须重建)。
-        if (_danmakuAss.Active && _danmakuAss.Epoch == _mediaEpoch && IsDanmakuAssTrackAlive()) return;
+        // 节流: PLAYBACK_RESTART 在每次 seek/解除暂停后都会来, 1.5s 内不重复读 track-list(20+ 次原生属性读)。
+        if (_danmakuAss.Active && _danmakuAss.Epoch == _mediaEpoch)
+        {
+            var now = Environment.TickCount64;
+            if (now - _danmakuAss.LastTrackCheckTick < 1500) return;
+            _danmakuAss.LastTrackCheckTick = now;
+            if (IsDanmakuAssTrackAlive()) return;
+        }
         RequestDanmakuAssRefresh(immediate: true);
     }
 
@@ -500,6 +509,7 @@ public partial class PlayerWindow
         _danmakuAss.HitOffsetY = hitOffsetY;
         _danmakuAss.Unavailable = false;
         _danmakuAss.UnavailableLogged = false;
+        _danmakuAss.LastTrackCheckTick = Environment.TickCount64;
         if (previousPath.Length > 0 && !string.Equals(previousPath, filePath, StringComparison.Ordinal))
             TryDeleteDanmakuAssFile(previousPath);
         CleanupStaleDanmakuAssFiles();
