@@ -123,6 +123,15 @@ public partial class PlayerWindow : FluentWindow
 
             // 先置位再动后续事件, 避免 Owner/IsVisible 变化触发重入集成。
             _videoOverlayIntegrated = true;
+            // 渲染路径诊断(只读): 确认视频浮层是分层子窗口 → WPF 走软件渲染路径。
+            // 默认只写内存状态; 环境变量 BILIDESK_UI_PROBE=1 时额外写一行到诊断日志。
+            try
+            {
+                const int GWL_EXSTYLE = -20;
+                var exStyle = GetWindowLongPtr(overlayHwnd, GWL_EXSTYLE).ToInt64();
+                UiRenderDiagnostics.ReportOverlay("播放器浮层", fw.AllowsTransparency, exStyle);
+            }
+            catch { /* 诊断失败不影响集成 */ }
             // 库仍按"顶层窗口"订阅 LocationChanged/LayoutUpdated, 会用它自己的屏幕坐标
             // 覆盖子窗口位置。改成子窗口后必须摘掉这三条对齐路径, 由下面按客户区坐标同步。
             // 摘不干净(库每次 Show/模板重建都会重挂), 所以再挂一层原生兜底:
