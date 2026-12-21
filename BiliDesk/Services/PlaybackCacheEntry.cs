@@ -56,6 +56,21 @@ internal sealed class PlaybackCacheEntry : IDisposable
     public long CachedBytes => _ranges.CachedBytes;
     public DateTime LastAccessUtc { get; private set; } = DateTime.UtcNow;
 
+    /// <summary>
+    /// 回源建连超时。只约束 TCP+TLS 建连(正常 CDN 实测 ~200ms); 5s 足以覆盖慢网,
+    /// 又不会让不可达的 PCDN 节点把 mpv 的 audio-files 从流拖到 15s 才发现打不开。
+    /// </summary>
+    private static readonly TimeSpan UpstreamConnectTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// 上游响应头超时: 连上了却迟迟不回响应头(黑洞节点)也不能让 mpv 的 audio-files 挂几十秒。
+    /// 只约束“发请求 + 读响应头”阶段; 响应头到达后立即取消定时器, 后续的长流式读取不受影响
+    /// (长视频的总读取时长远大于 8s, 不能给整个 body 设总超时)。
+    /// </summary>
+    private static readonly TimeSpan UpstreamHeaderTimeout = TimeSpan.FromSeconds(8);
+
+    // 注意声明顺序: CreateHttp() 会读 UpstreamConnectTimeout, 静态字段按声明顺序初始化;
+    // 必须先声明超时常量再声明 Http, 否则会拿到 default(TimeSpan)=0 让 SocketsHttpHandler 抛异常。
     private static readonly HttpClient Http = CreateHttp();
 
     private static HttpClient CreateHttp()
@@ -65,7 +80,7 @@ internal sealed class PlaybackCacheEntry : IDisposable
             // 必须不解压: 否则字节数与 Content-Length 对不上, Range 语义全乱。
             AutomaticDecompression = DecompressionMethods.None,
             AllowAutoRedirect = true,
-            ConnectTimeout = TimeSpan.FromSeconds(15),
+            ConnectTimeout = UpstreamConnectTimeout,
             PooledConnectionLifetime = TimeSpan.FromMinutes(5)
         };
         return new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
@@ -103,13 +118,18 @@ internal sealed class PlaybackCacheEntry : IDisposable
             var isHead = string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase);
 
             var total = Total;
-            if (total <= 0) { await EnsureTotalAsync().ConfigureAwait(false); total = Total; }
 
             if (total <= 0)
             {
-                // 拿不到总长(极少数): chunked-less, 以"读到连接关闭"为界顺流。
-                var hs = HttpRangeHeader.TryParse(rangeHeader, 0, out var s0, out _, out _) ? s0 : 0;
-                await ServeUnknownTotalAsync(stream, hs, isHead).ConfigureAwait(false);
+                // 总长未知(预热探测尚未回来, 或探测受慢/不可达上游拖累):
+                // 不再等后台探测完成 —— 否则不可达节点会让 mpv 的请求先陪探测等一个连接超时,
+                // 再在转发时等第二个连接超时(实测 15s+15s≈30s 首帧)。直接一次回源、拿到响应头再转发。
+                // 保留客户端请求的区间(闭区间 → 开区间; 开区间/后缀/无 Range 按到 EOF 处理),
+                // 精确向上游要同一段, 不能把整文件都回给只请求了前 200KB 的播放器。
+                var hasRange0 = HttpRangeHeader.TryParse(rangeHeader, 0, out var s0, out var e0, out _);
+                var start0 = hasRange0 ? s0 : 0;
+                long? endExclusive0 = hasRange0 && e0 >= 0 ? e0 + 1 : null;
+                await ServeUnknownTotalAsync(stream, start0, endExclusive0, isHead).ConfigureAwait(false);
                 return;
             }
 
@@ -190,28 +210,110 @@ internal sealed class PlaybackCacheEntry : IDisposable
         }
     }
 
-    /// <summary>总长未知时的降级路径: 不写 Content-Length, 以连接关闭为 EOF。</summary>
-    private async Task ServeUnknownTotalAsync(NetworkStream stream, long start, bool isHead)
+    /// <summary>
+    /// 总长未知时的直接回源路径: 先向上游发一次 Range 请求([start, endExclusive) 或开区间),
+    /// 拿到响应头后再决定写给客户端什么。
+    ///   · 上游不可达 / 非成功状态 / 忽略 Range 返回 200 且起点 &gt; 0 → 明确回 502(或 416),
+    ///     响应头尚未写给客户端, 可以干净地失败; 让 mpv 的 audio-files 从流快速失败, 而不是先收一个
+    ///     200 空体(那会白等两段连接超时, 最终仍是音轨数 0);
+    ///   · 上游成功 → 按上游给的 206/200 头(含 Content-Range / Content-Length)原样转发并写缓存,
+    ///     206 只转发请求区间内的字节; 上游忽略 Range 返回 200 时整段透传(响应头/长度也按整段)。
+    /// 对上游只发这一次请求, 不再和 ProbeTotalAsync 的探测串联。
+    /// </summary>
+    private async Task ServeUnknownTotalAsync(NetworkStream stream, long start, long? endExclusive, bool isHead)
     {
-        var headers = new List<(string, string)> { ("Accept-Ranges", "bytes") };
-        if (!string.IsNullOrEmpty(_contentType)) headers.Insert(0, ("Content-Type", _contentType!));
-        await WriteHeaderAsync(stream, 200, "OK", headers).ConfigureAwait(false);
-        if (isHead) return;
-
-        var buf = new byte[IoChunkBytes];
-        var pos = start;
-        while (!_disposed)
+        try
         {
-            var cached = ReadCached(pos, long.MaxValue, buf);
-            if (cached > 0)
+            using var request = new HttpRequestMessage(HttpMethod.Get, _url);
+            request.Headers.TryAddWithoutValidation("Referer", _referer);
+            request.Headers.TryAddWithoutValidation("User-Agent", _userAgent);
+            request.Headers.TryAddWithoutValidation("Accept-Encoding", "identity");
+            // 无 Range / 后缀区间(总长未知无法定位)时不发 Range, 让上游回整段 200;
+            // 有区间时发精确闭区间: bytes=start-(endExclusive-1), 开区间则不发结束位。
+            if (start > 0 || endExclusive.HasValue)
+                request.Headers.Range = new RangeHeaderValue(start,
+                    endExclusive.HasValue ? endExclusive.Value - 1 : (long?)null);
+
+            HttpResponseMessage resp;
+            using var headerCts = new CancellationTokenSource(UpstreamHeaderTimeout);
+            try
             {
-                await stream.WriteAsync(buf.AsMemory(0, cached)).ConfigureAwait(false);
-                pos += cached;
-                continue;
+                resp = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, headerCts.Token)
+                    .ConfigureAwait(false);
+                headerCts.CancelAfter(Timeout.InfiniteTimeSpan);   // 响应头已到: 流式读取不再受这个超时约束
             }
-            var moved = await FetchAndTeeAsync(pos, null, stream).ConfigureAwait(false);
-            if (moved <= 0) break;
-            break;   // 开区间回源会一路走到 EOF 才返回
+            catch
+            {
+                await PlaybackCacheService.WriteSimpleAsync(stream, 502, "Bad Gateway").ConfigureAwait(false);
+                return;
+            }
+
+            using (resp)
+            {
+                if (resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
+                {
+                    await PlaybackCacheService.WriteSimpleAsync(stream, 416, "Range Not Satisfiable").ConfigureAwait(false);
+                    return;
+                }
+                if (!resp.IsSuccessStatusCode || (resp.StatusCode == HttpStatusCode.OK && start > 0))
+                {
+                    await PlaybackCacheService.WriteSimpleAsync(stream, 502, "Bad Gateway").ConfigureAwait(false);
+                    return;
+                }
+
+                TryLearnMeta(resp);
+
+                var isPartial = resp.StatusCode == HttpStatusCode.PartialContent;
+                var status = isPartial ? 206 : 200;
+                var headers = new List<(string, string)> { ("Accept-Ranges", "bytes") };
+                if (!string.IsNullOrEmpty(_contentType)) headers.Add(("Content-Type", _contentType!));
+                // 206 只转发请求范围内的数据(上游可能给得更多/更少); 200 是上游忽略 Range 的整段响应,
+                // 长度与内容都以整段为准, 不能按客户端请求区间截断后仍声称整段 Content-Length。
+                long? copyEnd = isPartial ? endExclusive : null;
+                var contentRange = resp.Content.Headers.ContentRange;
+                if (isPartial && contentRange != null && contentRange.HasRange && contentRange.From.HasValue)
+                {
+                    headers.Add(("Content-Range", contentRange.ToString()));
+                    var delta = contentRange.From.Value - start;   // 正常为 0; 非 0 时以响应头起点为准并整体平移上限
+                    if (delta != 0)
+                    {
+                        start = contentRange.From.Value;
+                        if (copyEnd.HasValue) copyEnd += delta;
+                    }
+                }
+                if (resp.Content.Headers.ContentLength is long length)
+                {
+                    if (copyEnd.HasValue && copyEnd.Value - start < length) length = copyEnd.Value - start;
+                    headers.Add(("Content-Length", length.ToString()));
+                }
+
+                await WriteHeaderAsync(stream, status, status == 206 ? "Partial Content" : "OK", headers)
+                    .ConfigureAwait(false);
+                if (isHead) return;
+
+                await using var src = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false);
+                var buf = new byte[IoChunkBytes];
+                var pos = start;
+                while (!_disposed && (!copyEnd.HasValue || pos < copyEnd.Value))
+                {
+                    var want = copyEnd.HasValue
+                        ? (int)Math.Min(buf.Length, copyEnd.Value - pos)
+                        : buf.Length;
+                    if (want <= 0) break;
+                    int read;
+                    try { read = await src.ReadAsync(buf.AsMemory(0, want)).ConfigureAwait(false); }
+                    catch { break; }
+                    if (read <= 0) break;
+                    try { await stream.WriteAsync(buf.AsMemory(0, read)).ConfigureAwait(false); }
+                    catch { break; }   // 客户端断开
+                    TryCacheWrite(pos, buf, read);
+                    pos += read;
+                }
+            }
+        }
+        catch
+        {
+            // 响应头已发出后上游断流等: 只能截断连接, 由播放器侧自愈兜底。
         }
     }
 
@@ -314,8 +416,10 @@ internal sealed class PlaybackCacheEntry : IDisposable
             request.Headers.Range = new RangeHeaderValue(
                 pos, endExclusive.HasValue ? endExclusive.Value - 1 : (long?)null);
 
-            using var resp = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead)
+            using var headerCts = new CancellationTokenSource(UpstreamHeaderTimeout);
+            using var resp = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, headerCts.Token)
                 .ConfigureAwait(false);
+            headerCts.CancelAfter(Timeout.InfiniteTimeSpan);   // 响应头已到: 流式读取不再受这个超时约束
             if (resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable) return 0;
             if (!resp.IsSuccessStatusCode) return 0;
             // 服务器忽略 Range 回了整段(200)且我们要的不是开头 ⇒ 字节对不上, 放弃。
@@ -372,7 +476,7 @@ internal sealed class PlaybackCacheEntry : IDisposable
     {
         try
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            using var cts = new CancellationTokenSource(UpstreamHeaderTimeout);
             using var request = new HttpRequestMessage(HttpMethod.Get, _url);
             request.Headers.TryAddWithoutValidation("Referer", _referer);
             request.Headers.TryAddWithoutValidation("User-Agent", _userAgent);

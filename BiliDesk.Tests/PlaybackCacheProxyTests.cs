@@ -86,6 +86,47 @@ public class PlaybackCacheProxyTests
         return (resp.StatusCode, data);
     }
 
+    /// <summary>
+    /// 上游连不上(回环端口未监听, 等价于连不上的 PCDN 节点)时, 代理必须明确回 502:
+    /// 此前总长未知路径会先写 200 OK 再吐 0 字节, mpv 的 audio-files 从流白等后仍没有音轨。
+    /// </summary>
+    [Fact]
+    public async Task UnreachableOrigin_ReturnsBadGatewayInsteadOfEmptyOk()
+    {
+        // 拿一个空闲回环端口后立刻释放: 往上连会被立即拒绝, 不依赖外网、也不等长超时。
+        var portProbe = new TcpListener(IPAddress.Loopback, 0);
+        portProbe.Start();
+        var deadPort = ((IPEndPoint)portProbe.LocalEndpoint).Port;
+        portProbe.Stop();
+
+        var svcType = typeof(PlaybackCacheService);
+        var svc = svcType.GetProperty("Instance")!.GetValue(null)!;
+        var started = (bool)svcType.GetMethod("EnsureStarted")!.Invoke(svc, null)!;
+        if (!started) return;
+
+        var create = svcType.GetMethod("CreateSession", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var session = create.Invoke(svc, null)!;
+        try
+        {
+            var register = session.GetType().GetMethod("Register",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
+            var proxyUrl = (string)register.Invoke(session, new object[] { $"http://127.0.0.1:{deadPort}/v" })!;
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            using var req = new HttpRequestMessage(HttpMethod.Get, proxyUrl);
+            req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, 199_999);
+            using var resp = await http.SendAsync(req);
+            sw.Stop();
+            Assert.Equal(HttpStatusCode.BadGateway, resp.StatusCode);
+            // 连不上应当快速失败, 不能拖到旧的 15s 连接超时(甚至探测+转发两段)。
+            Assert.True(sw.ElapsedMilliseconds < 5_000, $"耗时 {sw.ElapsedMilliseconds}ms");
+        }
+        finally
+        {
+            session.GetType().GetMethod("Dispose")!.Invoke(session, null);
+        }
+    }
+
     /// <summary>最小的可 Range 假源站(TcpListener, 服务一个固定字节数组, 统计被请求次数)。</summary>
     private sealed class RangeOrigin : IDisposable
     {
