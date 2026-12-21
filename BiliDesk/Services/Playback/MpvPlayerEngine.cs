@@ -253,12 +253,21 @@ public sealed class MpvPlayerEngine : IDisposable
         var ctx = _ctx;
         if (!IsUsable || ctx == IntPtr.Zero) { error = "engine-disposed"; return -1; }
         if (string.IsNullOrWhiteSpace(path)) { error = "empty-path"; return -1; }
-        var rc = MpvNative.Command(ctx, "sub-add", path, "select", title ?? "", lang ?? "");
+        var wanted = title ?? "";
+        // 先清掉所有同名残留轨(上一次 sub-remove 失败/同名轨): 只删 type=sub 且 title 完全相同的轨,
+        // 保证下面的 track-list 认领不会拿到旧轨 id, 也不会留下两条同名轨同时渲染。
+        foreach (var old in GetTracks())
+        {
+            if (string.Equals(old.Type, "sub", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(old.Title, wanted, StringComparison.Ordinal))
+                MpvNative.Command(ctx, "sub-remove", old.Id.ToString(CultureInfo.InvariantCulture));
+        }
+        var rc = MpvNative.Command(ctx, "sub-add", path, "select", wanted, lang ?? "");
         if (rc < 0) { error = MpvNative.ErrorString(rc); return -1; }
         foreach (var t in GetTracks())
         {
             if (string.Equals(t.Type, "sub", StringComparison.OrdinalIgnoreCase)
-                && string.Equals(t.Title, title, StringComparison.Ordinal))
+                && string.Equals(t.Title, wanted, StringComparison.Ordinal))
                 return t.Id;
         }
         error = "track-not-found";

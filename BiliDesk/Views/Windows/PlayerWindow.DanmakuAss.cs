@@ -53,14 +53,18 @@ public partial class PlayerWindow
 
     private DanmakuAssState _danmakuAss = new();
 
-    /// <summary>环境变量强制 WPF 弹幕(用于 A/B 对比或故障回退): BILIDESK_DANMAKU_WPF=1(非 0/false)。</summary>
-    private static bool DanmakuAssDisabledByEnv()
+    /// <summary>环境变量强制 WPF 弹幕(用于 A/B 对比或故障回退): BILIDESK_DANMAKU_WPF=1(非 0/false)。进程级只读一次。</summary>
+    private static readonly bool DanmakuAssEnvOff = ComputeDanmakuAssEnvOff();
+
+    private static bool ComputeDanmakuAssEnvOff()
     {
         var v = Environment.GetEnvironmentVariable("BILIDESK_DANMAKU_WPF");
         if (string.IsNullOrWhiteSpace(v)) return false;
         v = v!.Trim();
         return v != "0" && !string.Equals(v, "false", StringComparison.OrdinalIgnoreCase);
     }
+
+    private static bool DanmakuAssDisabledByEnv() => DanmakuAssEnvOff;
 
     /// <summary>当前是否满足走 ASS 弹幕轨的条件(纯状态判断, 不发起生成)。</summary>
     private bool CanUseDanmakuAss(out string reason)
@@ -419,6 +423,7 @@ public partial class PlayerWindow
         _danmakuAss.Epoch = epoch;
         _danmakuAss.Active = true;
         _danmakuAss.Unavailable = false;
+        _danmakuAss.UnavailableLogged = false;
         if (previousPath.Length > 0 && !string.Equals(previousPath, filePath, StringComparison.Ordinal))
             TryDeleteDanmakuAssFile(previousPath);
         CleanupStaleDanmakuAssFiles();
