@@ -677,10 +677,16 @@ public partial class ApiClient
                     var wanted = AudioPreference.Normalize(audioTier ?? AudioTier.Auto);
                     AudioCandidate? bestAudio = null;
                     var bestRank = int.MinValue;
+                    var blockPcdn = Svc.Settings.BlockPcdn;
                     foreach (var a in audioCandidates)
                     {
                         var rank = AudioRank(a, wanted);
                         if (rank == int.MinValue) continue;      // 这一档被指定档位排除了
+                        // 屏蔽 PCDN 的兜底: 这一档连同 backupUrl 全是 PCDN 时降权, 让有正常 CDN 候选的
+                        // 其它档位(哪怕低一档)优先。否则会被调度到伪装 PCDN 节点(连不上或极慢): 从流
+                        // 打不开 → mpv 音轨数=0、首帧被拖到几十秒。全档都是 PCDN 时降权相同, 仍按原优先级挑。
+                        // (首选是 baseUrl; 正常情况下 backupUrl 里有正常 CDN, BuildPool 过滤后即选中它。)
+                        if (blockPcdn && !CdnService.HasNonPcdnCandidate(a.Urls)) rank -= 10_000;
                         if (bestAudio == null || rank > bestRank ||
                             (rank == bestRank && a.Bandwidth > bestAudio.Bandwidth))
                         {

@@ -163,4 +163,113 @@ public class CdnSelectionTests
             SettingsStore.Instance.BlockPcdn = oldPcdn;
         }
     }
+
+    /// <summary>
+    /// 伪装 PCDN 域 `*.edge.mountaintoys.cn` 必须整域识别, 不能只看 os=mcdn:
+    /// 现场故障片(qn=80)的音频 baseUrl 正是该域 os=coso1bv / os=bcache 的地址(实测连接超时),
+    /// 而同候选 backupUrl(cn-gddg-cm-01-0x.bilivideo.com) 实测 206 正常。
+    /// </summary>
+    [Theory]
+    [InlineData("https://xy113x207x85x195xy.edge.mountaintoys.cn/upgcxcode/a.m4s?os=coso1bv")]
+    [InlineData("https://xy113x207x85x195xy.edge.mountaintoys.cn/upgcxcode/a.m4s?os=bcache")]
+    [InlineData("https://xy113x207x85x195xy.edge.mountaintoys.cn/upgcxcode/a.m4s?os=mcdn")]
+    [InlineData("https://xy113x207x85x195xy.edge.mountaintoys.cn/upgcxcode/a.m4s")]
+    [InlineData("https://edge.mountaintoys.cn/a.m4s")]
+    [InlineData("https://XY113.EDGE.MOUNTAINTOYS.CN/a.m4s")]
+    [InlineData("https://x.mcdn.bilivideo.cn/a.m4s?os=cosbv")]
+    [InlineData("https://x.pcdn.example.com/a.m4s")]
+    [InlineData("https://upos-sz-mirrorcos.bilivideo.com/a.m4s?os=mcdn-x")]
+    public void 伪装边缘域与os_mcdn都识别为PCDN(string url)
+        => Assert.True(CdnService.IsPcdn(url));
+
+    [Theory]
+    [InlineData("https://cn-gddg-cm-01-02.bilivideo.com/upgcxcode/a.m4s?os=bcache")]
+    [InlineData("https://upos-sz-mirrorcos.bilivideo.com/a.m4s?os=cosbv")]
+    [InlineData("https://notmountaintoys.cn/a.m4s")]
+    [InlineData("https://edge.mountaintoys.cn.evil.example/a.m4s")]
+    [InlineData("https://upos-sz-mirrorali.bilivideo.com/a.m4s")]
+    public void 普通CDN与相似域名不误判为PCDN(string url)
+        => Assert.False(CdnService.IsPcdn(url));
+
+    [Fact]
+    public void 屏蔽PCDN时伪装域音频改选正常备份线路()
+    {
+        var oldMode = SettingsStore.Instance.CdnMode;
+        var oldPcdn = SettingsStore.Instance.BlockPcdn;
+        SettingsStore.Instance.CdnMode = CdnSelectMode.ServerDefault;
+        SettingsStore.Instance.BlockPcdn = true;
+        try
+        {
+            const string tail = "/upgcxcode/17/98/1/1-1-30280.m4s?e=x&os=coso1bv";
+            var pcdn = "https://xy113x207x85x195xy.edge.mountaintoys.cn" + tail;
+            var backup1 = "https://cn-gddg-cm-01-02.bilivideo.com" + tail;
+            var backup2 = "https://cn-gddg-cm-01-04.bilivideo.com" + tail;
+
+            Assert.Equal(backup1, CdnService.Instance.SelectSecondaryUrl(pcdn, new[] { pcdn, backup1, backup2 }));
+            Assert.Equal(backup1, CdnService.Instance.SelectSecondaryUrl(backup1, new[] { backup1, backup2 }));
+            Assert.True(CdnService.HasNonPcdnCandidate(new[] { pcdn, backup1 }));
+            Assert.False(CdnService.HasNonPcdnCandidate(new[] { pcdn }));
+        }
+        finally
+        {
+            SettingsStore.Instance.CdnMode = oldMode;
+            SettingsStore.Instance.BlockPcdn = oldPcdn;
+        }
+    }
+
+    /// <summary>
+    /// 整条流全是 PCDN 时的兜底: 不盲目换 host(伪装域签名换标准 CDN 实测 403),
+    /// 只在原候选内把可达概率较高的 mcdn.bilivideo.cn 排到伪装域前面; 只有伪装域时仍原样给出。
+    /// </summary>
+    [Fact]
+    public void 全PCDN时优先mcdn而不是连不上的伪装域()
+    {
+        var oldMode = SettingsStore.Instance.CdnMode;
+        var oldPcdn = SettingsStore.Instance.BlockPcdn;
+        SettingsStore.Instance.CdnMode = CdnSelectMode.ServerDefault;
+        SettingsStore.Instance.BlockPcdn = true;
+        try
+        {
+            const string tail = "/upgcxcode/17/98/1/1-1-30280.m4s?e=x&os=bcache";
+            var pretend = "https://xy113x207x85x195xy.edge.mountaintoys.cn" + tail;
+            var mcdn = "https://xy223x109x234x76xy.mcdn.bilivideo.cn" + tail;
+
+            Assert.Equal(mcdn, CdnService.Instance.SelectSecondaryUrl(pretend, new[] { pretend, mcdn }));
+            Assert.Equal(pretend, CdnService.Instance.SelectSecondaryUrl(pretend, new[] { pretend }));
+        }
+        finally
+        {
+            SettingsStore.Instance.CdnMode = oldMode;
+            SettingsStore.Instance.BlockPcdn = oldPcdn;
+        }
+    }
+
+    /// <summary>
+    /// 手动指定 CDN 换 host 时不能拿伪装域当模板(签名与 host 绑定, 换标准 CDN 实测 403);
+    /// 候选里同时有正常模板时应优先拿正常那条换 host。
+    /// </summary>
+    [Fact]
+    public void 手动指定CDN时不拿伪装域当换host模板()
+    {
+        var oldMode = SettingsStore.Instance.CdnMode;
+        var oldId = SettingsStore.Instance.CdnManualId;
+        var oldPcdn = SettingsStore.Instance.BlockPcdn;
+        SettingsStore.Instance.CdnMode = CdnSelectMode.Manual;
+        SettingsStore.Instance.CdnManualId = "cos";
+        SettingsStore.Instance.BlockPcdn = false;
+        try
+        {
+            const string tail = "/upgcxcode/17/98/1/1-1-30280.m4s?e=x&os=coso1bv";
+            var pretend = "https://xy113x207x85x195xy.edge.mountaintoys.cn" + tail;
+            var normal = "https://upos-sz-mirrorali.bilivideo.com" + tail;
+            var picked = CdnService.Instance.SelectSecondaryUrl(pretend, new[] { pretend, normal });
+            Assert.Equal("https://upos-sz-mirrorcos.bilivideo.com" + tail, picked);
+        }
+        finally
+        {
+            SettingsStore.Instance.CdnMode = oldMode;
+            SettingsStore.Instance.CdnManualId = oldId;
+            SettingsStore.Instance.BlockPcdn = oldPcdn;
+        }
+    }
 }

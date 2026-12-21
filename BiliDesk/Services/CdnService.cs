@@ -18,7 +18,14 @@ namespace BiliDesk.Services;
 /// 其它 host(`upos-sz-mirror*` / `estgoss` / `bcache` / `*.edge.mountaintoys.cn`)均可替换。
 ///
 /// PCDN 有两种写法(也见 CdnOption): 域名带 `mcdn.` / `pcdn.`, 或伪装域名
-/// `*.edge.mountaintoys.cn` —— 域名看不出特征, 靠 query 里的 `os=mcdn` 认, 只看域名会漏掉。
+/// `*.edge.mountaintoys.cn` —— 伪装域的 os 参数可以是 mcdn / coso1bv / bcache 等,
+/// 所以该域整域按 PCDN 处理(其它域再靠 query 里的 os=mcdn 认)。
+///
+/// 伪装域名不能只认 `os=mcdn`: 实测同一域 `*.edge.mountaintoys.cn` 下还有
+/// `os=coso1bv` / `os=bcache` 的音频地址(伪装成 COS/bcache 标签, 域名本身就是 PCDN 边缘节点)。
+/// 这类节点可能直接连不上; 而它的签名与 host 绑定 —— 实测把它的 URL 换到
+/// `cn-gddg-cm-01-0x.bilivideo.com` / `upos-sz-mirror*.bilivideo.com` 全部 403,
+/// 所以屏蔽 PCDN 的安全兜底只能是选接口同时给的正常 backupUrl 或重新取流，绝不能盲目换 host。
 ///
 /// 不要按 host 名给线路打"不能 seek"的黑名单: 同一份签名换到任何 host, 条件 Range 全部 206,
 /// 复现不出 412。真正的缺陷在重建定位上(见 PlayerWindow 的 :start-time 兜底), 与线路无关,
@@ -79,18 +86,31 @@ public sealed class CdnService
     /// <summary>
     /// 组出可用的候选池: 先按「屏蔽 PCDN」过滤, 再兜底到不过滤。
     ///
-    /// 过滤后一条不剩时宁可不过滤 —— 换 CDN/PCDN 偏好是锦上添花,
-    /// 绝不能因为它让本来能播的视频播不了。
+    /// 过滤后一条不剩(整条流全是 PCDN)时的兜底:
+    ///   · 不盲目换 host —— 伪装域 `*.edge.mountaintoys.cn` 的签名与 host 绑定, 实测换标准 CDN 全部 403;
+    ///   · 只把候选排个优先级再原样使用: 可达概率较高的 `mcdn.bilivideo.cn` 等排前,
+    ///     连不上的伪装域 `*.edge.mountaintoys.cn` 排最后(实测前者 206/后者连接超时);
+    ///   · 真正的重取 playurl / 换音质档由上层(取流与播放自愈)负责, 本类不凭空造地址。
     /// </summary>
     private static List<string> BuildPool(string url, IReadOnlyList<string> allCandidates)
     {
-        var pool = SettingsStore.Instance.BlockPcdn
+        var blockPcdn = SettingsStore.Instance.BlockPcdn;
+        var pool = blockPcdn
             ? allCandidates.Where(u => !IsPcdn(u)).ToList()
             : new List<string>(allCandidates);
-        if (pool.Count == 0) pool = new List<string>(allCandidates);
+        if (pool.Count == 0 && blockPcdn && allCandidates.Count > 0)
+        {
+            // 全 PCDN: 稳定保留原顺序的前提下, 把伪装域排到最后(OrderBy 是稳定排序)。
+            pool = allCandidates.Where(u => !string.IsNullOrWhiteSpace(u))
+                .OrderBy(PcdnFallbackRank).ToList();
+        }
         if (pool.Count == 0) pool = new List<string> { url };
         return pool;
     }
+
+    /// <summary>全 PCDN 兜底时的排序键: 普通 PCDN(如 mcdn.bilivideo.cn)=1, 伪装域(*.edge.mountaintoys.cn)=2。</summary>
+    private static int PcdnFallbackRank(string url)
+        => IsMountaintoysHost(SafeHost(url)) ? 2 : 1;
 
     /// <summary>
     /// 从池子里挑一个**可换模板**, 换成指定 host。
@@ -98,7 +118,10 @@ public sealed class CdnService
     /// </summary>
     private static string? TryBuildSwapped(List<string> pool, string targetHost)
     {
-        var template = pool.FirstOrDefault(IsSwappableTemplate);
+        // 优先拿非 PCDN 的候选当模板: 伪装域(`*.edge.mountaintoys.cn`)的签名与 host 绑定,
+        // 拿它换 host 会 403; 候选池不过滤时(BlockPcdn=false)它仍可能排在第一位。
+        var template = pool.FirstOrDefault(u => IsSwappableTemplate(u) && !IsPcdn(u))
+                       ?? pool.FirstOrDefault(IsSwappableTemplate);
         return template == null ? null : ReplaceHost(template, targetHost);
     }
 
@@ -106,13 +129,15 @@ public sealed class CdnService
     /// 这条线路能不能当"换 host 的模板"。
     ///
     /// `*.mcdn.bilivideo.cn` 的签名与该 host 绑死, 换成任何标准 CDN 都 403,
-    /// 所以它不能当模板。其它 host(含伪装成 edge.* 但 os=mcdn 的那些)都可以。
+    /// 所以它不能当模板。伪装域 `*.edge.mountaintoys.cn` 实测同样 403 (os=coso1bv/bcache),
+    /// 也不能当模板。其它 host(upos-* / estgoss / bcache)都可以。
     /// </summary>
     private static bool IsSwappableTemplate(string url)
     {
         var host = SafeHost(url);
         return host.Length > 0 &&
-               !host.Contains("mcdn.", StringComparison.OrdinalIgnoreCase);
+               !host.Contains("mcdn.", StringComparison.OrdinalIgnoreCase) &&
+               !IsMountaintoysHost(host);
     }
 
     private static string SafeHost(string url)
@@ -142,6 +167,8 @@ public sealed class CdnService
     ///   2. 伪装域名: 实测 B 站给过 `mv0bz14m.edge.mountaintoys.cn` /
     ///      `b-baacc8r65...edge.mountaintoys.cn`, 域名完全看不出 PCDN 特征,
     ///      但 query 里带 `os=mcdn`。只看域名会漏掉它们。
+    ///      同一域下还见过 `os=coso1bv` / `os=bcache` 的变体(伪装成 COS/bcache 标签),
+    ///      所以 `*.edge.mountaintoys.cn` 整域都按 PCDN 处理, 不再依赖 os 参数的值。
     /// </summary>
     public static bool IsPcdn(string url)
     {
@@ -153,6 +180,7 @@ public sealed class CdnService
             if (host.Contains("mcdn.", StringComparison.OrdinalIgnoreCase) ||
                 host.Contains("pcdn.", StringComparison.OrdinalIgnoreCase))
                 return true;
+            if (IsMountaintoysHost(host)) return true;
 
             var query = uri.Query;
             if (query.Length == 0) return false;
@@ -167,5 +195,28 @@ public sealed class CdnService
             return false;
         }
         catch { return false; }
+    }
+
+    /// <summary>
+    /// 是不是 B 站 PCDN 的伪装边缘域 `*.edge.mountaintoys.cn`(含裸域)。
+    /// 不按 os 参数判断: 实测同一域下 os 可以是 mcdn / coso1bv / bcache。
+    /// </summary>
+    private static bool IsMountaintoysHost(string host)
+    {
+        var h = host.TrimEnd('.');
+        return h.Equals("edge.mountaintoys.cn", StringComparison.OrdinalIgnoreCase) ||
+               h.EndsWith(".edge.mountaintoys.cn", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 候选里(含备用线路)是否至少有一条非 PCDN 地址。供选音轨时避开
+    /// “整档候选全是 PCDN”的音质档(有正常 backup 的其它档优先, 避免选定后从流不可达)。
+    /// </summary>
+    public static bool HasNonPcdnCandidate(IReadOnlyList<string>? candidates)
+    {
+        if (candidates == null || candidates.Count == 0) return false;
+        foreach (var u in candidates)
+            if (!string.IsNullOrWhiteSpace(u) && !IsPcdn(u)) return true;
+        return false;
     }
 }
