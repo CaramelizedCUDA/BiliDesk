@@ -271,12 +271,31 @@ public partial class PlayerWindow
         if (path.Length > 0) TryDeleteDanmakuAssFile(path);
     }
 
-    /// <summary>起播/恢复(MediaPlayer 的 PLAYBACK_RESTART)时调用: 首次挂载或换清晰度后重挂弹幕字幕轨。</summary>
+    /// <summary>核对当前记录的弹幕字幕轨是否仍真实存在于 mpv 的 track-list 里(媒体重载/聆听切换会卸载旧轨, 字段却来不及清)。</summary>
+    private bool IsDanmakuAssTrackAlive()
+    {
+        if (_danmakuAss.TrackId < 0 || _mpv == null) return false;
+        try
+        {
+            foreach (var t in _mpv.GetTracks())
+            {
+                if (t.Id == _danmakuAss.TrackId
+                    && string.Equals(t.Type, "sub", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(t.Title, DanmakuAssRenderer.TrackTitle, StringComparison.Ordinal))
+                    return true;
+            }
+        }
+        catch { /* 刚失效的引擎: 当作轨不在了, 下面重建会走失败回退 */ }
+        return false;
+    }
+
+    /// <summary>起播/恢复(MediaPlayer 的 PLAYBACK_RESTART)时调用: 首次挂载/换清晰度/聆听切换/媒体重载后重挂或自愈弹幕字幕轨。</summary>
     private void OnDanmakuAssPlaybackReady()
     {
         if (_closing || _isLive || _isListenMode) return;
         if (!CanUseDanmakuAss(out _)) return;
-        if (_danmakuAss.Active && _danmakuAss.TrackId >= 0 && _danmakuAss.Epoch == _mediaEpoch) return;
+        // 已挂且同片: 再核对轨道真的还在(同片重载媒体/退出聆听后旧轨已被 mpv 卸载, 必须重建)。
+        if (_danmakuAss.Active && _danmakuAss.Epoch == _mediaEpoch && IsDanmakuAssTrackAlive()) return;
         RequestDanmakuAssRefresh(immediate: true);
     }
 
