@@ -350,7 +350,10 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private long? HitDanmakuTimestamp(Point pointInVideoArea)
     {
-        if (_closing || _isLive || _flying.Count == 0 || VideoAreaRoot == null) return null;
+        if (_closing || _isLive || VideoAreaRoot == null) return null;
+        // ASS 弹幕后端接管时没有任何 WPF 弹幕元素/_flying: 命中改用排轨元数据按当前媒体时间现算。
+        if (_danmakuAss.Active) return HitDanmakuAssTimestamp(pointInVideoArea);
+        if (_flying.Count == 0) return null;
 
         // 倒序遍历: 后加入的画在上层, 与视觉叠放顺序一致
         for (var i = _flying.Count - 1; i >= 0; i--)

@@ -311,4 +311,52 @@ public class DanmakuAssRendererTests
         Assert.Equal(items.Count, r.EventCount + r.DroppedCount);
         Assert.Equal(r.EventCount, Dialogues(r).Count);
     }
+
+    [Fact]
+    public void 时间点命中元数据_滚动与固定弹幕都给出脚本几何()
+    {
+        var items = new List<RawDanmaku>
+        {
+            new(1.0, "空降 03:45 好看", 1),
+            new(2.0, "顶部 01:02", 5),
+            new(2.0, "没有时间点的弹幕", 1),
+        };
+        var r = DanmakuAssRenderer.Build(items, Options(fontSize: 24, effect: DanmakuTextEffect.Off), _ => 100);
+        Assert.Equal(3, r.EventCount);
+        // 只有带时间点的两条产生命中框(03:45 = 225000ms, 01:02 = 62000ms)。
+        Assert.Equal(2, r.Hits.Count);
+        var roll = r.Hits[0];
+        Assert.Equal(225000, roll.TimestampMs);
+        Assert.False(roll.IsFixed);
+        Assert.Equal(1.0, roll.StartSeconds, 6);
+        Assert.Equal(8.0, roll.DurationSeconds, 6);
+        Assert.Equal(1280.0, roll.X1, 6);
+        Assert.Equal(-100.0, roll.X2, 6);
+        Assert.Equal(6.0, roll.Y, 6);
+        Assert.Equal(100.0, roll.Width, 6);
+        Assert.Equal(36.0, roll.LaneHeight, 6);
+        var top = r.Hits[1];
+        Assert.Equal(62000, top.TimestampMs);
+        Assert.True(top.IsFixed);
+        Assert.Equal(2.0, top.StartSeconds, 6);
+        Assert.Equal(4.0, top.DurationSeconds, 6);
+        // 顶部固定弹幕水平居中: x = (1280-100)/2 = 590, y = 槽位 0 顶部 = 6。
+        Assert.Equal(590.0, top.X1, 6);
+        Assert.Equal(590.0, top.X2, 6);
+        Assert.Equal(6.0, top.Y, 6);
+        Assert.Equal(100.0, top.Width, 6);
+        // 没有时间点的不产生命中(保持 Hits 只含可点条目)。
+        Assert.DoesNotContain(r.Hits, h => h.TimestampMs == 0);
+    }
+
+    [Fact]
+    public void 非法字体名_生成器回退系统安全字体而不是破坏ASS字段()
+    {
+        var items = new List<RawDanmaku> { new(1.0, "字体", 1) };
+        var r = DanmakuAssRenderer.Build(items, Options(effect: DanmakuTextEffect.Off) with { FontName = "bad,font{x}" }, _ => 100);
+        Assert.DoesNotContain("bad,font", r.Text);
+        Assert.Contains("\\fn" + DanmakuAssRenderer.SafeFontName, r.Text);
+        var ok = DanmakuAssRenderer.Build(items, Options(effect: DanmakuTextEffect.Off) with { FontName = "SimHei" }, _ => 100);
+        Assert.Contains("\\fnSimHei", ok.Text);
+    }
 }

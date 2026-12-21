@@ -39,6 +39,21 @@ public sealed record DanmakuAssOptions
     public double LaneGap { get; init; } = 12;
 }
 
+/// <summary>
+/// 带空降时间点的弹幕的命中几何(脚本像素): 供 ASS 模式下复刻 WPF 的“点弹幕时间点跳转”手势。
+/// ASS 后端不创建 WPF 元素, _flying 为空; 命中改用这里的排轨结果按当前媒体时间现算。
+/// </summary>
+public readonly record struct DanmakuAssHit(
+    long TimestampMs,
+    double StartSeconds,
+    double DurationSeconds,
+    bool IsFixed,
+    double X1,
+    double X2,
+    double Y,
+    double Width,
+    double LaneHeight);
+
 /// <summary>一次 ASS 生成的结果(供调用方记安全日志, 不含弹幕原文)。</summary>
 public sealed class DanmakuAssResult
 {
@@ -50,6 +65,8 @@ public sealed class DanmakuAssResult
     public int InputCount { get; init; }
     /// <summary>排轨时被丢弃的条数(没有可用泳道/槽位, 与 WPF 实时排轨同一规则)。</summary>
     public int DroppedCount { get; init; }
+    /// <summary>带空降时间点且成功排入脚本的弹幕命中框(没有则为空表)。</summary>
+    public IReadOnlyList<DanmakuAssHit> Hits { get; init; } = Array.Empty<DanmakuAssHit>();
 }
 
 /// <summary>
@@ -184,7 +201,9 @@ public static class DanmakuAssRenderer
         var opacity = Math.Clamp(options.Opacity, 0.0, 1.0);
         var level = Math.Clamp(options.SpeedLevel, DanmakuMotion.MinSpeedLevel, DanmakuMotion.MaxSpeedLevel);
         var effect = DanmakuTextEffects.Normalize(options.Effect);
-        var font = string.IsNullOrWhiteSpace(options.FontName) ? SafeFontName : options.FontName.Trim();
+        var rawFont = string.IsNullOrWhiteSpace(options.FontName) ? SafeFontName : options.FontName.Trim();
+        // 样式行里逗号是字段分隔符、反斜杠/大括号会破坏 override 标签: 调用方传了非法字体名就回退系统安全字体。
+        var font = IsSafeAssFontName(rawFont) ? rawFont : SafeFontName;
         var scrollSeconds = DanmakuMotion.ScrollSeconds(level);
         var fixedSeconds = DanmakuMotion.FixedSeconds(level);
         var scrollCs = (long)Math.Round(scrollSeconds * 100.0);
@@ -244,6 +263,7 @@ public static class DanmakuAssRenderer
         var bottomSlots = new List<(double until, int slot)>(laneCount);
         var eventCount = 0;
         var dropped = 0;
+        List<DanmakuAssHit>? hits = null;
 
         // 每条事件共用的外观标签(不含颜色/位置/文本), 预先拼好减少每条的重复格式化。
         var baseTags = string.Create(CultureInfo.InvariantCulture,
@@ -253,6 +273,8 @@ public static class DanmakuAssRenderer
         {
             var text = item.Text;
             if (string.IsNullOrEmpty(text)) { dropped++; continue; }
+            // 时间点只解析一次: 既用于命中元数据/宽度(固定弹幕带时间点也要量宽), 也用于下面的分段着色。
+            var hasTimestamp = TimestampParser.TryFindFirst(text, out var tsSpan) && tsSpan.Milliseconds > 0;
 
             // 时间轴: ASS 精度 10ms(厘秒), 起点/时长都取整到厘秒, 动画时长与事件时长一致。
             var startCs = Math.Max(0L, (long)Math.Round(item.Time * 100.0));
@@ -285,15 +307,26 @@ public static class DanmakuAssRenderer
                 }
                 if (slot < 0) { dropped++; continue; }
                 table.Add((startCs / 100.0 + fixedSeconds, slot));
+                double slotTop;
                 if (fixedTop)
                 {
                     var top = topOffset + slot * laneHeight;
+                    slotTop = top;
                     posTags = string.Create(CultureInfo.InvariantCulture, $"\\an8\\pos{Num(w / 2.0)},{Num(top)}");
                 }
                 else
                 {
                     var bottom = Math.Max(topOffset, areaHeight - topOffset - slot * laneHeight);
+                    slotTop = Math.Max(topOffset, areaHeight - topOffset - (slot + 1) * laneHeight);
                     posTags = string.Create(CultureInfo.InvariantCulture, $"\\an2\\pos{Num(w / 2.0)},{Num(bottom)}");
+                }
+                if (hasTimestamp)
+                {
+                    // 固定弹幕只有带时间点时才测宽(命中框要水平居中宽度); 其余固定弹幕不付测量成本。
+                    var hitWidth = MeasureWidthSafe(measure, text, fontSize);
+                    (hits ??= new List<DanmakuAssHit>()).Add(new DanmakuAssHit(
+                        tsSpan.Milliseconds, startCs / 100.0, fixedSeconds, IsFixed: true,
+                        (w - hitWidth) / 2.0, (w - hitWidth) / 2.0, slotTop, hitWidth, laneHeight));
                 }
                 // 顶/底固定弹幕最后 0.6s 线性淡出(与 DanmakuMotion.FixedOpacity 一致)。
                 fadeTag = "\\fad(0," + ((long)Math.Round(FixedFadeSeconds * 1000.0)).ToString(CultureInfo.InvariantCulture) + ")";
@@ -301,10 +334,7 @@ public static class DanmakuAssRenderer
             else
             {
                 // 文本宽度: 与 WPF 一样按整条弹幕的可见文本测量(徽标/时间点分段不改变总量)。
-                double measured;
-                try { measured = measure(text); } catch { measured = EstimateWidth(text); }
-                if (double.IsNaN(measured) || double.IsInfinity(measured) || measured < 0) measured = EstimateWidth(text);
-                var width = Math.Max(1.0, measured);
+                var width = MeasureWidthSafe(measure, text, fontSize);
 
                 // ---- 泳道分配(与 PlayerWindow.AllocateRollingLane 相同) ----
                 var bestLane = -1;
@@ -336,6 +366,12 @@ public static class DanmakuAssRenderer
                 var y = topOffset + bestLane * laneHeight;
                 // 左上对齐: 从画面右缘外(w) 匀速移到左缘外(-width), 时长 scrollSeconds。
                 posTags = string.Create(CultureInfo.InvariantCulture, $"\\an7\\move({Num(w)},{Num(y)},{Num(-width)},{Num(y)},0,{durCs * 10})");
+                if (hasTimestamp)
+                {
+                    (hits ??= new List<DanmakuAssHit>()).Add(new DanmakuAssHit(
+                        tsSpan.Milliseconds, startCs / 100.0, scrollSeconds, IsFixed: false,
+                        w, -width, y, width, laneHeight));
+                }
             }
 
             // ---- 文本组装(与 WPF AddDanmaku 的 runs 同一套语义) ----
@@ -349,13 +385,13 @@ public static class DanmakuAssRenderer
                 sb.Append("{\\c&H").Append(AccentColor).Append("&\\b1}我 {\\b0").Append(mainColorTag).Append('}');
             }
             // 空降时间点: 与 WPF 的 runs 同语义 —— 时间点那段单独金色 + 半粗 + 下划线, 其余恢复主色/正常字重。
-            if (TimestampParser.TryFindFirst(text, out var span))
+            if (hasTimestamp)
             {
-                if (span.Start > 0) AppendEscaped(sb, text[..span.Start]);
+                if (tsSpan.Start > 0) AppendEscaped(sb, text[..tsSpan.Start]);
                 sb.Append("{\\c&H").Append(AccentColor).Append("&\\b1\\u1}");
-                AppendEscaped(sb, text.Substring(span.Start, span.Length));
+                AppendEscaped(sb, text.Substring(tsSpan.Start, tsSpan.Length));
                 sb.Append("{\\b0\\u0").Append(mainColorTag).Append('}');
-                var tail = span.Start + span.Length;
+                var tail = tsSpan.Start + tsSpan.Length;
                 if (tail < text.Length) AppendEscaped(sb, text[tail..]);
             }
             else
@@ -372,7 +408,26 @@ public static class DanmakuAssRenderer
             EventCount = eventCount,
             InputCount = list.Count,
             DroppedCount = dropped,
+            Hits = (IReadOnlyList<DanmakuAssHit>?)hits ?? Array.Empty<DanmakuAssHit>(),
         };
+    }
+
+    private static bool IsSafeAssFontName(string s)
+    {
+        if (s.Length == 0 || s.Length > 64) return false;
+        foreach (var c in s)
+        {
+            if (c == ',' || c == '{' || c == '}' || c == '\\' || c == '\r' || c == '\n' || char.IsControl(c)) return false;
+        }
+        return true;
+    }
+
+    private static double MeasureWidthSafe(Func<string, double> measure, string text, double fontSize)
+    {
+        double measured;
+        try { measured = measure(text); } catch { measured = EstimateWidth(text, fontSize); }
+        if (double.IsNaN(measured) || double.IsInfinity(measured) || measured < 0) measured = EstimateWidth(text, fontSize);
+        return Math.Max(1.0, measured);
     }
 
     /// <summary>兜底宽度估算(脚本像素): 中日韩/全角按 1em, 其它按 0.56em。仅供单测和测量委托异常时使用。</summary>

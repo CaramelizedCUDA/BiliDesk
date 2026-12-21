@@ -49,6 +49,12 @@ public partial class PlayerWindow
         public int Epoch = -1;
         /// <summary>防抖定时器(滑杆拖动/窗口缩放时合并连续请求)。</summary>
         public DispatcherTimer? Debounce;
+        /// <summary>带空降时间点的弹幕命中框(脚本像素; 由最近一次成功应用的生成结果给出)。</summary>
+        public IReadOnlyList<DanmakuAssHit> Hits = Array.Empty<DanmakuAssHit>();
+        /// <summary>命中换算: 脚本像素 / DIP(= osd 宽 / 视频区 DIP 宽), 以及画面矩形在视频区里的 DIP 偏移(黑边)。</summary>
+        public double HitScale = 1.0;
+        public double HitOffsetX;
+        public double HitOffsetY;
     }
 
     private DanmakuAssState _danmakuAss = new();
@@ -215,6 +221,7 @@ public partial class PlayerWindow
         _danmakuAss.TrackId = -1;
         var path = _danmakuAss.FilePath;
         _danmakuAss.FilePath = "";
+        _danmakuAss.Hits = Array.Empty<DanmakuAssHit>();
         if (id >= 0 && sameMedia && _mpv != null)
         {
             try { _mpv.RemoveExternalSubtitle(id); } catch { }
@@ -248,6 +255,7 @@ public partial class PlayerWindow
         StopDanmakuAssDebounce();
         var old = _danmakuAss.FilePath;
         _danmakuAss.FilePath = "";
+        _danmakuAss.Hits = Array.Empty<DanmakuAssHit>();
         if (old.Length > 0) TryDeleteDanmakuAssFile(old);
     }
 
@@ -264,6 +272,7 @@ public partial class PlayerWindow
         _danmakuAss.TrackId = -1;
         var path = _danmakuAss.FilePath;
         _danmakuAss.FilePath = "";
+        _danmakuAss.Hits = Array.Empty<DanmakuAssHit>();
         if (id >= 0 && sameMedia && _mpv != null)
         {
             try { _mpv.RemoveExternalSubtitle(id); } catch { }
@@ -289,6 +298,43 @@ public partial class PlayerWindow
         return false;
     }
 
+    /// <summary>
+    /// ASS 弹幕后端下的空降时间点命中(与 WPF 版 HitDanmakuTimestamp 同一手势语义):
+    /// 按当前媒体时间 + 排轨结果(脚本像素)现算每条带时间点弹幕的矩形, 再换算到 VideoAreaRoot 的 DIP 坐标。
+    /// 命中范围取整条弹幕; 固定弹幕淡出到很淡后不再可点; 倒序遍历 = 后画在上。
+    /// </summary>
+    private long? HitDanmakuAssTimestamp(Point pointInVideoArea)
+    {
+        if (_closing || _isLive || _mpv == null || !_danmakuAss.Active || _danmakuAss.Hits.Count == 0) return null;
+        double now;
+        try { now = EngineTimeMs / 1000.0; } catch { return null; }
+        if (now < 0) return null;
+        var scale = _danmakuAss.HitScale > 0 ? _danmakuAss.HitScale : 1.0;
+        var ox = _danmakuAss.HitOffsetX;
+        var oy = _danmakuAss.HitOffsetY;
+        var hits = _danmakuAss.Hits;
+        for (var i = hits.Count - 1; i >= 0; i--)
+        {
+            var h = hits[i];
+            var end = h.StartSeconds + h.DurationSeconds;
+            if (now < h.StartSeconds || now > end) continue;
+            if (h.IsFixed && end - now < 0.3) continue; // 淡出到几乎不可见时不再可点(近似 WPF 的 Opacity<0.25)
+            double x = h.X1;
+            if (!h.IsFixed && h.DurationSeconds > 0)
+            {
+                var p = Math.Clamp((now - h.StartSeconds) / h.DurationSeconds, 0.0, 1.0);
+                x = h.X1 + (h.X2 - h.X1) * p;
+            }
+            var left = ox + x / scale;
+            var top = oy + h.Y / scale;
+            var width = h.Width / scale;
+            var height = h.LaneHeight / scale;
+            if (pointInVideoArea.X < left || pointInVideoArea.X > left + width) continue;
+            if (pointInVideoArea.Y < top || pointInVideoArea.Y > top + height) continue;
+            return h.TimestampMs;
+        }
+        return null;
+    }
     /// <summary>起播/恢复(MediaPlayer 的 PLAYBACK_RESTART)时调用: 首次挂载/换清晰度/聆听切换/媒体重载后重挂或自愈弹幕字幕轨。</summary>
     private void OnDanmakuAssPlaybackReady()
     {
@@ -315,8 +361,9 @@ public partial class PlayerWindow
     ///     osd-dimensions 暂时拿不到时退回视频区的物理像素尺寸(按 DPI 缩放换算), 等起播/尺寸回调再重建。
     ///   · scale = osd.w / 视频区 DIP 宽(通常等于 DPI 缩放): 字号/边距/间距都乘它换算成 OSD 像素。
     /// </summary>
-    private DanmakuAssOptions SnapshotDanmakuAssOptions()
+    private DanmakuAssOptions SnapshotDanmakuAssOptions(out double hitScale, out double hitOffsetX, out double hitOffsetY)
     {
+        hitScale = 1.0; hitOffsetX = 0; hitOffsetY = 0;
         var dpi = 1.0;
         try { dpi = VisualTreeHelper.GetDpi(this).DpiScaleX; } catch { }
         if (dpi <= 0 || double.IsNaN(dpi) || double.IsInfinity(dpi)) dpi = 1.0;
@@ -330,17 +377,22 @@ public partial class PlayerWindow
         var hasOsd = DanmakuAssViewport.TryParseOsdDimensions(dims, out osdW, out osdH, out ml, out mr, out mt, out mb);
         var scale = dpi;
         double scriptW, scriptH;
-        if (hasOsd && areaW > 0)
+        var ratioOk = hasOsd && areaW > 0 && osdW / areaW > 0.1 && osdW / areaW < 16.0;
+        if (ratioOk)
         {
-            var ratio = osdW / areaW;
-            if (ratio > 0.1 && ratio < 16.0) scale = ratio;
+            scale = osdW / areaW;
             scriptW = Math.Max(1.0, osdW - ml - mr);
             scriptH = Math.Max(1.0, osdH - mt - mb);
+            // 命中换算: 画面矩形左上角相对视频区的 DIP 偏移就是左/上黑边; 脚本像素 ÷ scale = DIP。
+            hitScale = scale;
+            hitOffsetX = ml / scale;
+            hitOffsetY = mt / scale;
         }
         else
         {
             scriptW = Math.Max(1.0, areaW * scale);
             scriptH = Math.Max(1.0, areaH * scale);
+            hitScale = scale;
         }
         var fontName = DanmakuAssRenderer.ResolveFontName(UiFont.Current.Source);
         return new DanmakuAssOptions
@@ -373,7 +425,7 @@ public partial class PlayerWindow
 
         var gen = ++_danmakuAss.Gen;
         var epoch = _mediaEpoch;
-        var opts = SnapshotDanmakuAssOptions();
+        var opts = SnapshotDanmakuAssOptions(out var hitScale, out var hitOffsetX, out var hitOffsetY);
         var items = _danmaku.ToArray(); // 后台线程只读副本, 不碰 UI 线程的 List
         var sw = Stopwatch.StartNew();
         _danmakuAss.Generating = true;
@@ -441,6 +493,11 @@ public partial class PlayerWindow
         _danmakuAss.FilePath = filePath;
         _danmakuAss.Epoch = epoch;
         _danmakuAss.Active = true;
+        // 空降时间点命中框随轨道一起生效(ASS 模式没有 WPF 元素, HitDanmakuTimestamp 改用这份元数据)。
+        _danmakuAss.Hits = result.Hits;
+        _danmakuAss.HitScale = hitScale;
+        _danmakuAss.HitOffsetX = hitOffsetX;
+        _danmakuAss.HitOffsetY = hitOffsetY;
         _danmakuAss.Unavailable = false;
         _danmakuAss.UnavailableLogged = false;
         if (previousPath.Length > 0 && !string.Equals(previousPath, filePath, StringComparison.Ordinal))
