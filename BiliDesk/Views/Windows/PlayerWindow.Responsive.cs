@@ -201,6 +201,8 @@ public partial class PlayerWindow : FluentWindow
         QueueEndPageRelayout();
         // 字幕的字号/最大宽跟着视频区尺寸走(全屏/铺满/窄窗都要重算)
         ApplySubtitleStyle();
+        // 弹幕 ASS 字幕轨的 PlayRes 跟视频画面矩形走: 尺寸变化后防抖重建(无 ASS 轨/未启用时内部早退)。
+        OnDanmakuAssViewportChanged();
         // 章节胶囊: 窄窗收成图标按钮。
         // 阈值(820)比这里收弹幕区域/音量滑杆的 520 高 —— 章节胶囊是最"软"的一项,
         // 该在它们之前先让位; 但它只换形态不收入口(600px 的窗口里照样要能跳章)。

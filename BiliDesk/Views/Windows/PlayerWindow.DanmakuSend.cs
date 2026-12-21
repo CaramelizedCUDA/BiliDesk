@@ -314,7 +314,12 @@ public partial class PlayerWindow : FluentWindow
 
         // 立即上屏: 不等下一次 Dispatch —— 网络往返后播放位置早已越过 seconds,
         // 再派发会看起来"晚了一拍"。弹幕开关关闭时不显示(但仍留在时间轴上)。
-        if (_danmakuOn) AddDanmaku(text, 1, seconds, 0xFFFFFF, mine: true);
+        if (_danmakuOn)
+        {
+            // ASS 后端接管时不能只 AddDanmaku(WPF 不显示): 立刻按含这条新弹幕的完整列表重建脚本并换轨。
+            if (PreferDanmakuAssBackend()) RequestDanmakuAssRefresh(immediate: true);
+            else AddDanmaku(text, 1, seconds, 0xFFFFFF, mine: true);
+        }
 
         _indexInLib = Math.Min(_indexInLib + 1, _danmaku.Count);
     }

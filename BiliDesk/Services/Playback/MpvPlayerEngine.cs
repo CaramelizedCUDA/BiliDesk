@@ -239,6 +239,40 @@ public sealed class MpvPlayerEngine : IDisposable
     /// <summary>透传任意 mpv 命令（留给上层处理罕见操作；常规播放请用上面的专用方法）。</summary>
     public int Command(params string[] args) => MpvNative.Command(RequireContext(), args);
 
+    // ---------------------------------------------------------------- 外部字幕轨（弹幕 ASS）
+
+    /// <summary>
+    /// 添加一条外部字幕轨并选中（<c>sub-add &lt;path&gt; select &lt;title&gt; &lt;lang&gt;</c>）。
+    /// 成功返回 mpv 分配的轨道 id；失败返回 -1 并给出简短原因（不含路径/签名 URL）。
+    /// title 用来在 track-list 里认领自己那条轨：只认领 title 完全相同的字幕轨，不猜 sid，
+    /// 也不会动其它字幕轨。命令本身是同步的，轨道表在返回时已可见。
+    /// </summary>
+    public int AddExternalSubtitle(string path, string title, string lang, out string error)
+    {
+        error = "";
+        var ctx = _ctx;
+        if (!IsUsable || ctx == IntPtr.Zero) { error = "engine-disposed"; return -1; }
+        if (string.IsNullOrWhiteSpace(path)) { error = "empty-path"; return -1; }
+        var rc = MpvNative.Command(ctx, "sub-add", path, "select", title ?? "", lang ?? "");
+        if (rc < 0) { error = MpvNative.ErrorString(rc); return -1; }
+        foreach (var t in GetTracks())
+        {
+            if (string.Equals(t.Type, "sub", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(t.Title, title, StringComparison.Ordinal))
+                return t.Id;
+        }
+        error = "track-not-found";
+        return -1;
+    }
+
+    /// <summary>移除指定 id 的外部字幕轨（只动这一条轨道，其它字幕/视频/音频轨不受影响）。</summary>
+    public int RemoveExternalSubtitle(int trackId)
+    {
+        var ctx = _ctx;
+        if (!IsUsable || ctx == IntPtr.Zero) return -1;
+        return MpvNative.Command(ctx, "sub-remove", trackId.ToString(CultureInfo.InvariantCulture));
+    }
+
     // ---------------------------------------------------------------- 直接读属性（罕见值，例如分辨率/渲染像素格式）
 
     public string? GetPropertyString(string name) => IsUsable ? MpvNative.GetPropertyString(_ctx, name) : null;

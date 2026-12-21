@@ -518,6 +518,8 @@ public partial class PlayerWindow
             MarkSeekIssued(resumeTarget);
         }
         // _resumeAfterSwitchMs / _resumeByStartTime 已在上面取出并清零。
+        // 起播/换清晰度后: 把弹幕 ASS 字幕轨挂到当前文件上(已挂且同片则幂等跳过)。
+        OnDanmakuAssPlaybackReady();
     }
 
     /// <summary>旧 EncounteredError 事件（UI 线程）。</summary>

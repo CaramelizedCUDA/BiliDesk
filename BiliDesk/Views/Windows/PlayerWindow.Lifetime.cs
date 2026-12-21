@@ -77,6 +77,8 @@ public partial class PlayerWindow : FluentWindow
             // 不随窗口销毁, 所以必须显式解绑, 否则窗口关了渲染回调还在,
             // 回调里又摸 DanmakuCanvas —— 轻则空转, 重则已释放对象。
             StopDanmakuClock();
+            // 移除弹幕 ASS 字幕轨、停防抖、删缓存文件(在引擎释放之前做; 之后拆解顺序不受影响)。
+            DisposeDanmakuAssOnClose();
 
             // 立刻停掉声音: 真正的 Stop() 会阻塞约 1 秒, 只能丢到后台线程去做(见 TeardownAndCloseAsync),
             // 而 Hide() 之后窗口已经看不见了、音频却还在播, 听起来就是"关掉后余音半秒"。

@@ -982,6 +982,8 @@ public partial class PlayerWindow : FluentWindow
         // LabelOf("自动 (最高可用)"), 会把控制栏那个小按钮撑宽。
         _qualities.Clear();
         QualityList?.Items.Clear();
+        // 换片先作废/清理上一条的 ASS 弹幕后端状态(旧文件/旧轨由 mpv 在换文件时卸载; 这里不发 sub-remove)。
+        ResetDanmakuAssForNewMedia();
         _danmaku.Clear();
         _danmakuRaw.Clear();
         // 本机发出去的弹幕属于"上一条视频": 不清的话, 新片的同一时间点会冒出上一片的"我"弹幕
@@ -1550,6 +1552,8 @@ public partial class PlayerWindow : FluentWindow
         // 浮层窗口当前的 DPI 缩放缓存(逐帧位移对齐物理像素用): 窗口级显示态, 换片不清,
         // 新弹幕上屏时会按实际 DPI 重新刷新。
         nameof(_danmakuPixelScale),
+        // VOD 弹幕 ASS 字幕轨后端的整个状态对象(引用类型): 窗口级状态, 换片由 ResetDanmakuAssForNewMedia 清理。
+        nameof(_danmakuAss),
         nameof(_teardownDone),       // 拆解只做一次
         nameof(_runtimeRegistered),  // 注册计数, 生命周期是窗口而非片源
         // libmpv 引擎的窗口级状态(见 PlayerWindow.Mpv.cs): 创建标记/事件节流游标都是窗口生命周期,
@@ -1854,6 +1858,8 @@ public partial class PlayerWindow : FluentWindow
                 _danmaku.AddRange(ApplyDanmakuFilter(_danmakuRaw));
                 _indexInLib = 0;
                 ResetLanes();
+                // 本地/下载伴随弹幕同样优先走 ASS 字幕轨(点播口径; 不可用时内部回退 WPF)。
+                RequestDanmakuAssRefresh(immediate: true);
             }, TaskScheduler.FromCurrentSynchronizationContext());
         }
 

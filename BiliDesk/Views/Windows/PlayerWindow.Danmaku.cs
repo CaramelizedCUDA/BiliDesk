@@ -1324,6 +1324,8 @@ public partial class PlayerWindow : FluentWindow
                 MergeMyDanmaku();
                 _indexInLib = 0;
                 ResetLanes();
+                // 过滤后的弹幕数据就绪: VOD 走 ASS 字幕轨重建(异步); 不满足条件时由内部回退/移除。
+                RequestDanmakuAssRefresh(immediate: true);
             });
         }
         catch { /* 静默 */ }
@@ -1351,6 +1353,8 @@ public partial class PlayerWindow : FluentWindow
         _indexInLib = LowerBound(_danmaku, currentSeconds);
         ResetLanes();
         DanmakuCanvas.Children.Clear();
+        // 屏蔽/类型/颜色开关变化后 ASS 脚本也要按新筛选结果重建(防抖, 清屏后旧轨继续显示到新轨挂上)。
+        RequestDanmakuAssRefresh();
     }
 
     /// <summary>
@@ -1439,6 +1443,9 @@ public partial class PlayerWindow : FluentWindow
     private void DispatchDanmaku()
     {
         if (!_danmakuOn || _closing || _mpv == null || EngineLengthMs <= 0) return;
+        // ASS 字幕轨接管期间不创建任何 WPF 弹幕元素: 位置/动画由 mpv/libass 按播放时间推进。
+        // 不能等 _danmakuAss.Active: 首次生成在途时也得先挡住, 否则会先闪一批 WPF 弹幕再被清掉。
+        if (PreferDanmakuAssBackend()) return;
         var currentSeconds = EngineTimeMs / 1000.0;
         // 这里不校准弹幕时钟:
         // 本方法是"发弹幕"的入口, 第一句就按 `!_danmakuOn` 早退 —— 关掉弹幕之后时钟
@@ -2104,6 +2111,8 @@ public partial class PlayerWindow : FluentWindow
             DanmakuCanvas.Children.Clear();
             ResetLanes();
         }
+        // 开启: 重建/挂载 ASS 弹幕轨(或回退 WPF 后从当前位置补发); 关闭: 移除 ASS 弹幕轨。
+        RequestDanmakuAssRefresh(immediate: true);
         UpdateDanmakuButton();
     }
 
@@ -2171,6 +2180,8 @@ public partial class PlayerWindow : FluentWindow
         if (!_danmakuOn)
         {
             DanmakuCanvas.Children.Clear();
+            // 关闭弹幕: 立即移除 ASS 弹幕字幕轨(不碰其它字幕轨)并作废在途生成。
+            RequestDanmakuAssRefresh(immediate: true);
             return;
         }
         // 智能屏蔽 / 类型过滤都可能刚被改过: 用新规则重算一遍已加载的弹幕,
@@ -2248,6 +2259,9 @@ public partial class PlayerWindow : FluentWindow
                 f.Element.Opacity = nextOpacity;
             }
         }
+        // 字号/不透明度/速度/特效/字体/胶囊开关变化: ASS 模式下按新参数重新生成(防抖);
+        // 切到胶囊底衬时内部会自动移除弹幕轨并回退 WPF。
+        RequestDanmakuAssRefresh();
     }
 
     /// <summary>
