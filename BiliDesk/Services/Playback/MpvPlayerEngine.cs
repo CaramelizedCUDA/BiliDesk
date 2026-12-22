@@ -246,6 +246,20 @@ public sealed class MpvPlayerEngine : IDisposable
         finally { PerfProbe.EndMpvCall("Seek", perf); }
     }
 
+    /// <summary>
+    /// 异步跳转(UI 线程用)：mpv_command_async 只入队立即返回，不在调用线程等 mpv 核心锁/seek 执行完；
+    /// 同一 handle 上后续命令仍按调用顺序排队。返回 &lt;0 表示入队失败(与同步 Seek 的返回值语义不同：不等待执行结果)。
+    /// </summary>
+    public int SeekAsync(double seconds, bool exact = true)
+    {
+        var perf = PerfProbe.BeginMpvCall();
+        try
+        {
+            return MpvNative.CommandAsync(RequireContext(), 0, "seek", seconds.ToString("0.###", CultureInfo.InvariantCulture), exact ? "absolute+exact" : "absolute+keyframes");
+        }
+        finally { PerfProbe.EndMpvCall("SeekAsync", perf); }
+    }
+
     public int SetSpeed(double rate)
     {
         var perf = PerfProbe.BeginMpvCall();

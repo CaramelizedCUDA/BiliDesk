@@ -9,6 +9,7 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using BiliDesk.Helpers;
 using BiliDesk.Services;
+using BiliDesk.Services.Playback;
 
 namespace BiliDesk.Views;
 
@@ -217,18 +218,70 @@ public partial class PlayerWindow
             ActivateWpfDanmakuFallback();
     }
 
-    /// <summary>移除已挂载的弹幕字幕轨(只删自己这一条; 若媒体已切换则只清字段, 不拿旧 id 去删新文件的轨)。</summary>
+    // ------------------------------------------------------------ 引擎调用后台串行队列
+    //
+    // 高刷新率专项: mpv 的 sub-remove/sub-add/GetTracks/osd-dimensions 都是同步原生调用, 在加载/seek
+    // 过渡期可能等 mpv 核心锁, 过去直接在 UI 线程调用(由 PerfProbe 的 mpv_ui/* 计时暴露)。现在统一投到
+    // 后台串行队列(仍用同一个 MpvPlayerEngine; libmpv 句柄线程安全), 并用 _danmakuEngineGate 与换片时的
+    // engine.Load 串行: 旧代次的字幕轨不会挂到新文件或误删新轨; 关窗前 Teardown 等队列排空再拆引擎。
+
+    private Task _danmakuAssEngineQueue = Task.CompletedTask;
+    private readonly object _danmakuEngineGate = new();
+    private int _danmakuTrackToRemoveOnClose = -1;
+
+    private Task EnqueueDanmakuAssEngine(Action work)
+    {
+        var prev = _danmakuAssEngineQueue;
+        var next = Task.Run(() =>
+        {
+            try { prev.GetAwaiter().GetResult(); } catch { /* 前序失败不影响后续 */ }
+            try { work(); } catch { /* 拆解/换流瞬间忽略 */ }
+        });
+        _danmakuAssEngineQueue = next;
+        return next;
+    }
+
+    private Task<T> EnqueueDanmakuAssEngineAsync<T>(Func<T> work)
+    {
+        var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = EnqueueDanmakuAssEngine(() =>
+        {
+            try { tcs.TrySetResult(work()); }
+            catch (Exception ex) { tcs.TrySetException(ex); }
+        });
+        return tcs.Task;
+    }
+
+    /// <summary>关窗拆解前等 ASS 引擎队列排空(最多 1.5s, 避免异常内核拖死关闭; 等待本身在后台/异步, 不阻塞 UI)。</summary>
+    private async Task WaitDanmakuAssEngineIdleAsync()
+    {
+        var q = _danmakuAssEngineQueue;
+        if (q.IsCompleted) return;
+        try { await Task.WhenAny(q, Task.Delay(1500)); } catch { }
+    }
+
+    /// <summary>移除已挂载的弹幕字幕轨(只删自己这一条; 若媒体已切换则只清字段, 不拿旧 id 去删新文件的轨)。
+    /// 原生 sub-remove 投到后台队列, 不占 UI 线程。</summary>
     private void RemoveDanmakuAssTrackCore()
     {
         var id = _danmakuAss.TrackId;
         var sameMedia = _danmakuAss.Epoch == _mediaEpoch;
+        var epoch = _danmakuAss.Epoch;
         _danmakuAss.TrackId = -1;
         var path = _danmakuAss.FilePath;
         _danmakuAss.FilePath = "";
         _danmakuAss.Hits = Array.Empty<DanmakuAssHit>();
         if (id >= 0 && sameMedia && _mpv != null)
         {
-            try { _mpv.RemoveExternalSubtitle(id); } catch { }
+            var engine = _mpv;
+            EnqueueDanmakuAssEngine(() =>
+            {
+                lock (_danmakuEngineGate)
+                {
+                    if (_closing || epoch != _mediaEpoch) return; // 已换片/关窗: 旧轨随文件卸载, 绝不误删新文件同号轨
+                    try { engine.RemoveExternalSubtitle(id); } catch { }
+                }
+            });
         }
         if (path.Length > 0) TryDeleteDanmakuAssFile(path);
     }
@@ -250,6 +303,7 @@ public partial class PlayerWindow
     private void ResetDanmakuAssForNewMedia()
     {
         PerfProbe.NotePlayerDanmaku(false);
+        _danmakuTrackToRemoveOnClose = -1;
         _danmakuAss.Gen++;
         _danmakuAss.Dirty = false;
         _danmakuAss.Generating = false;
@@ -278,22 +332,20 @@ public partial class PlayerWindow
         var path = _danmakuAss.FilePath;
         _danmakuAss.FilePath = "";
         _danmakuAss.Hits = Array.Empty<DanmakuAssHit>();
-        if (id >= 0 && sameMedia && _mpv != null)
-        {
-            try { _mpv.RemoveExternalSubtitle(id); } catch { }
-        }
+        // 原生 sub-remove 不在 UI 线程做: 记下交给 TeardownAndCloseAsync 在后台(队列排空后)执行。
+        if (id >= 0 && sameMedia && _mpv != null) _danmakuTrackToRemoveOnClose = id;
         if (path.Length > 0) TryDeleteDanmakuAssFile(path);
     }
 
-    /// <summary>核对当前记录的弹幕字幕轨是否仍真实存在于 mpv 的 track-list 里(媒体重载/聆听切换会卸载旧轨, 字段却来不及清)。</summary>
-    private bool IsDanmakuAssTrackAlive()
+    /// <summary>在后台队列里核对弹幕字幕轨是否仍真实存在于 mpv 的 track-list(媒体重载/聆听切换会卸载旧轨)。</summary>
+    private static bool IsDanmakuAssTrackAlive(MpvPlayerEngine engine, int trackId)
     {
-        if (_danmakuAss.TrackId < 0 || _mpv == null) return false;
+        if (trackId < 0) return false;
         try
         {
-            foreach (var t in _mpv.GetTracks())
+            foreach (var t in engine.GetTracks())
             {
-                if (t.Id == _danmakuAss.TrackId
+                if (t.Id == trackId
                     && string.Equals(t.Type, "sub", StringComparison.OrdinalIgnoreCase)
                     && string.Equals(t.Title, DanmakuAssRenderer.TrackTitle, StringComparison.Ordinal))
                     return true;
@@ -352,9 +404,32 @@ public partial class PlayerWindow
             var now = Environment.TickCount64;
             if (now - _danmakuAss.LastTrackCheckTick < 1500) return;
             _danmakuAss.LastTrackCheckTick = now;
-            if (IsDanmakuAssTrackAlive()) return;
+            var engine = _mpv;
+            var trackId = _danmakuAss.TrackId;
+            var epoch = _mediaEpoch;
+            var gen = _danmakuAss.Gen;
+            if (engine != null && trackId >= 0)
+                _ = VerifyDanmakuAssTrackAliveAsync(engine, trackId, epoch, gen);
+            return;
         }
         RequestDanmakuAssRefresh(immediate: true);
+    }
+
+    /// <summary>后台读 track-list 核对弹幕轨存活; 回到 UI 线程只处理仍属当前代次的结果。</summary>
+    private async Task VerifyDanmakuAssTrackAliveAsync(MpvPlayerEngine engine, int trackId, int epoch, int gen)
+    {
+        bool alive;
+        try
+        {
+            alive = await EnqueueDanmakuAssEngineAsync(() =>
+            {
+                if (_closing || epoch != _mediaEpoch) return true; // 换片/关窗: 交给新流程, 不重复触发
+                return IsDanmakuAssTrackAlive(engine, trackId);
+            }).ConfigureAwait(true);
+        }
+        catch { alive = false; }
+        if (_closing || !_danmakuAss.Active || epoch != _mediaEpoch || gen != _danmakuAss.Gen) return;
+        if (!alive) RequestDanmakuAssRefresh(immediate: true);
     }
 
     /// <summary>视频区尺寸变化时调用(窗口缩放/全屏/铺满): 防抖重建, 让 PlayRes 与画面矩形匹配。</summary>
@@ -366,16 +441,15 @@ public partial class PlayerWindow
         RequestDanmakuAssRefresh(immediate: false);
     }
 
-    /// <summary>
-    /// 读取当前渲染参数快照(必须在 UI 线程调用):
-    ///   · 脚本像素 = mpv 的 OSD 像素。osd-dimensions 给出窗口 OSD 尺寸与视频画面四周黑边(mt/mb/ml/mr),
-    ///     常规 ASS 字幕坐标映射到视频画面矩形 → PlayRes = (osd.w-ml-mr, osd.h-mt-mb);
-    ///     osd-dimensions 暂时拿不到时退回视频区的物理像素尺寸(按 DPI 缩放换算), 等起播/尺寸回调再重建。
-    ///   · scale = osd.w / 视频区 DIP 宽(通常等于 DPI 缩放): 字号/边距/间距都乘它换算成 OSD 像素。
-    /// </summary>
-    private DanmakuAssOptions SnapshotDanmakuAssOptions(out double hitScale, out double hitOffsetX, out double hitOffsetY)
+    /// <summary>UI 线程抓取的弹幕 ASS 渲染参数(纯值; 原生 osd-dimensions 在后台队列读取后并入计算)。</summary>
+    private readonly record struct DanmakuAssUiInputs(
+        double AreaWidth, double AreaHeight, double Dpi,
+        double FontSize, double Opacity, int SpeedLevel, DanmakuTextEffect Effect, bool Colorful,
+        double AreaRatio, string FontName);
+
+    /// <summary>UI 线程只读 WPF 侧尺寸/DPI/当前弹幕设置(纯内存), 绝不调用 mpv 原生接口。</summary>
+    private DanmakuAssUiInputs CaptureDanmakuAssUiInputs()
     {
-        hitScale = 1.0; hitOffsetX = 0; hitOffsetY = 0;
         var dpi = 1.0;
         try { dpi = VisualTreeHelper.GetDpi(this).DpiScaleX; } catch { }
         if (dpi <= 0 || double.IsNaN(dpi) || double.IsInfinity(dpi)) dpi = 1.0;
@@ -383,9 +457,25 @@ public partial class PlayerWindow
         var areaH = DanmakuCanvas?.ActualHeight ?? 0;
         if (areaW <= 0) areaW = VideoAreaRoot?.ActualWidth ?? 0;
         if (areaH <= 0) areaH = VideoAreaRoot?.ActualHeight ?? 0;
+        var fontName = DanmakuAssRenderer.ResolveFontName(UiFont.Current.Source);
+        return new DanmakuAssUiInputs(areaW, areaH, dpi, _danmakuFontSize, _danmakuOpacity,
+            _danmakuSpeedLevel, _danmakuTextEffect, _danmakuColorful, _danmakuAreaRatio, fontName);
+    }
+
+    /// <summary>
+    /// 在后台线程计算 ASS 渲染参数与空降命中换算(可能读 mpv osd-dimensions, 不可在 UI 线程调用):
+    ///   · 脚本像素 = mpv 的 OSD 像素。osd-dimensions 给出窗口 OSD 尺寸与黑边(mt/mb/ml/mr),
+    ///     PlayRes = (osd.w-ml-mr, osd.h-mt-mb); 拿不到时退回视频区 DIP×DPI。
+    ///   · scale = osd.w / 视频区 DIP 宽(通常等于 DPI 缩放): 字号/边距/间距都乘它换算成 OSD 像素。
+    /// </summary>
+    private static DanmakuAssOptions BuildDanmakuAssOptions(DanmakuAssUiInputs ui, string? dims,
+        out double hitScale, out double hitOffsetX, out double hitOffsetY)
+    {
+        hitScale = 1.0; hitOffsetX = 0; hitOffsetY = 0;
+        var dpi = ui.Dpi;
+        var areaW = ui.AreaWidth;
+        var areaH = ui.AreaHeight;
         var osdW = 0.0; var osdH = 0.0; var ml = 0.0; var mr = 0.0; var mt = 0.0; var mb = 0.0;
-        string? dims = null;
-        try { dims = _mpv?.GetPropertyString("osd-dimensions"); } catch { }
         var hasOsd = DanmakuAssViewport.TryParseOsdDimensions(dims, out osdW, out osdH, out ml, out mr, out mt, out mb);
         var scale = dpi;
         double scriptW, scriptH;
@@ -395,7 +485,6 @@ public partial class PlayerWindow
             scale = osdW / areaW;
             scriptW = Math.Max(1.0, osdW - ml - mr);
             scriptH = Math.Max(1.0, osdH - mt - mb);
-            // 命中换算: 画面矩形左上角相对视频区的 DIP 偏移就是左/上黑边; 脚本像素 ÷ scale = DIP。
             hitScale = scale;
             hitOffsetX = ml / scale;
             hitOffsetY = mt / scale;
@@ -406,30 +495,30 @@ public partial class PlayerWindow
             scriptH = Math.Max(1.0, areaH * scale);
             hitScale = scale;
         }
-        var fontName = DanmakuAssRenderer.ResolveFontName(UiFont.Current.Source);
         return new DanmakuAssOptions
         {
             CanvasWidth = scriptW,
             CanvasHeight = scriptH,
-            FontSize = _danmakuFontSize * scale,
-            Opacity = _danmakuOpacity,
-            SpeedLevel = _danmakuSpeedLevel,
-            Effect = _danmakuTextEffect,
-            Colorful = _danmakuColorful,
-            AreaRatio = _danmakuAreaRatio,
-            FontName = fontName,
+            FontSize = ui.FontSize * scale,
+            Opacity = ui.Opacity,
+            SpeedLevel = ui.SpeedLevel,
+            Effect = ui.Effect,
+            Colorful = ui.Colorful,
+            AreaRatio = ui.AreaRatio,
+            FontName = ui.FontName,
             TopOffset = 6.0 * scale,
             LaneGap = 12.0 * scale,
         };
     }
 
-    /// <summary>后台生成 ASS → 写文件 → UI 线程挂到 mpv 字幕轨(失败自动回退 WPF 并记一次安全日志)。</summary>
+    /// <summary>后台生成 ASS → 写文件 → 后台队列挂到 mpv 字幕轨(失败自动回退 WPF 并记一次安全日志)。</summary>
     private async Task GenerateAndApplyDanmakuAssAsync()
     {
         if (_closing) return;
         if (!CanUseDanmakuAss(out _)) { DisarmDanmakuAss(); return; }
         if (_danmakuAss.Generating) { _danmakuAss.Dirty = true; return; }
-        if (_mpv == null) return;
+        var engine = _mpv;
+        if (engine == null) return;
         var lengthMs = 0L;
         try { lengthMs = EngineLengthMs; } catch { }
         if (lengthMs <= 0) return; // 还没起播/时长未知: 等 OnDanmakuAssPlaybackReady 再触发
@@ -437,7 +526,8 @@ public partial class PlayerWindow
 
         var gen = ++_danmakuAss.Gen;
         var epoch = _mediaEpoch;
-        var opts = SnapshotDanmakuAssOptions(out var hitScale, out var hitOffsetX, out var hitOffsetY);
+        // UI 线程只抓纯值(WPF 尺寸/DPI/设置), 不碰 mpv; osd-dimensions 在后台队列里读, 不阻塞 UI 线程。
+        var uiInputs = CaptureDanmakuAssUiInputs();
         var items = _danmaku.ToArray(); // 后台线程只读副本, 不碰 UI 线程的 List
         var sw = Stopwatch.StartNew();
         _danmakuAss.Generating = true;
@@ -445,17 +535,34 @@ public partial class PlayerWindow
         DanmakuAssResult? result = null;
         var filePath = "";
         var failed = "";
+        var hitScale = 1.0; var hitOffsetX = 0.0; var hitOffsetY = 0.0;
         try
         {
+            string? dims = null;
+            try
+            {
+                dims = await EnqueueDanmakuAssEngineAsync(() =>
+                {
+                    if (_closing || epoch != _mediaEpoch) return null;
+                    try { return engine.GetPropertyString("osd-dimensions"); } catch { return null; }
+                }).ConfigureAwait(true);
+            }
+            catch { }
+            if (_closing || gen != _danmakuAss.Gen || epoch != _mediaEpoch) return;
+
             var built = await Task.Run(() =>
             {
-                var r = DanmakuAssRenderer.Build(items, opts,
+                var opts = BuildDanmakuAssOptions(uiInputs, dims, out var hs, out var hox, out var hoy);
+                var rr = DanmakuAssRenderer.Build(items, opts,
                     text => DanmakuAssTextMeasurer.Measure(text, opts.FontName, opts.FontSize));
-                var p = r.EventCount > 0 ? TryWriteDanmakuAssFile(r.Text, gen) : "";
-                return (Result: r, Path: p);
-            });
+                var p = rr.EventCount > 0 ? TryWriteDanmakuAssFile(rr.Text, gen) : "";
+                return (Result: rr, Path: p, HitScale: hs, HitOffsetX: hox, HitOffsetY: hoy);
+            }).ConfigureAwait(true);
             result = built.Result;
             filePath = built.Path;
+            hitScale = built.HitScale;
+            hitOffsetX = built.HitOffsetX;
+            hitOffsetY = built.HitOffsetY;
         }
         catch (Exception ex)
         {
@@ -479,6 +586,7 @@ public partial class PlayerWindow
             // 没有任何事件(空列表或全部被排轨丢弃): 移除旧轨即可, 不标 Unavailable, 后续新弹幕还会再触发生成。
             RemoveDanmakuAssTrackCore();
             _danmakuAss.Active = false;
+            PerfProbe.NotePlayerDanmaku(false);
             LogDanmakuAss(0, result.Text.Length, generatedMs, applied: false, reason: "empty");
             return;
         }
@@ -488,20 +596,60 @@ public partial class PlayerWindow
             return;
         }
 
-        // ---- UI 线程: 换轨。先移除同片的旧弹幕轨(不碰其它字幕轨), 再 sub-add ... select 新文件。
+        // ---- 后台串行队列: 换轨。先移除同片的旧弹幕轨(不碰其它字幕轨), 再 sub-add ... select 新文件。
+        // 原生 sub-add 在加载/seek 过渡期可能等 mpv 核心锁, 不再放在 UI 线程; 队列保证与其它 ASS 原生操作有序。
         var previousPath = _danmakuAss.FilePath;
-        if (_danmakuAss.TrackId >= 0) RemoveDanmakuAssTrackCore();
-        var err = "";
-        var trackId = _mpv != null
-            ? _mpv.AddExternalSubtitle(filePath, DanmakuAssRenderer.TrackTitle, DanmakuAssRenderer.TrackLang, out err)
-            : -1;
-        if (trackId < 0)
+        var previousTrackId = (_danmakuAss.TrackId >= 0 && _danmakuAss.Epoch == epoch) ? _danmakuAss.TrackId : -1;
+        var applyPath = filePath;
+        (int TrackId, string Error) applied = (-1, "");
+        try
         {
+            applied = await EnqueueDanmakuAssEngineAsync(() =>
+            {
+                lock (_danmakuEngineGate)
+                {
+                    // 代次/关闭在锁内再核一次: PlayMedia 换片时也持同一闸门, 旧代次不可能落到新文件上。
+                    if (_closing || _mediaEpoch != epoch) return (-1, "stale");
+                    if (previousTrackId >= 0)
+                    {
+                        try { engine.RemoveExternalSubtitle(previousTrackId); } catch { }
+                    }
+                    var err = "";
+                    var tid = engine.AddExternalSubtitle(applyPath, DanmakuAssRenderer.TrackTitle, DanmakuAssRenderer.TrackLang, out err);
+                    return (tid, err);
+                }
+            }).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            applied = (-1, ex.GetType().Name);
+        }
+
+        if (_closing || gen != _danmakuAss.Gen || epoch != _mediaEpoch)
+        {
+            // 过期(换片/被更新请求取代/关窗): 若新轨已挂上去且媒体仍同代, 立刻排后台移除; 换片时旧文件轨道本来就被 mpv 卸载。
+            if (applied.TrackId >= 0 && epoch == _mediaEpoch && ReferenceEquals(engine, _mpv))
+            {
+                var staleId = applied.TrackId;
+                _ = EnqueueDanmakuAssEngine(() =>
+                {
+                    lock (_danmakuEngineGate)
+                    {
+                        if (_closing || epoch != _mediaEpoch) return;
+                        try { engine.RemoveExternalSubtitle(staleId); } catch { }
+                    }
+                });
+            }
             TryDeleteDanmakuAssFile(filePath);
-            MarkDanmakuAssUnavailable(result.EventCount, result.Text.Length, generatedMs, "sub-add:" + err, _danmakuAss.Active);
             return;
         }
-        _danmakuAss.TrackId = trackId;
+        if (applied.TrackId < 0)
+        {
+            TryDeleteDanmakuAssFile(filePath);
+            MarkDanmakuAssUnavailable(result.EventCount, result.Text.Length, generatedMs, "sub-add:" + applied.Error, _danmakuAss.Active);
+            return;
+        }
+        _danmakuAss.TrackId = applied.TrackId;
         _danmakuAss.FilePath = filePath;
         _danmakuAss.Epoch = epoch;
         _danmakuAss.Active = true;

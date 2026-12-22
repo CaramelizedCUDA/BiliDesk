@@ -163,12 +163,25 @@ public partial class PlayerWindow : FluentWindow
     {
         var engine = _mpv;
 
+        // 先等 ASS 弹幕的后台引擎队列排空(关窗已置 _closing, 队列内新操作都会跳过), 再在后台
+        // 移掉本窗最后一条弹幕轨并 Stop; 均在后台线程执行, 窗口隐藏后仍能迅速响应关闭。
+        await WaitDanmakuAssEngineIdleAsync();
+        var danmakuTrackToRemove = _danmakuTrackToRemoveOnClose;
+        _danmakuTrackToRemoveOnClose = -1;
+
         // 顺序：先 Stop（后台线程，mpv_terminate 可能等待解码/输出线程退出），
         // 再在 UI 线程释放宿主控件（含 ForegroundWindow 浮层），最后后台 Dispose 引擎。
         if (engine != null)
         {
             await Task.Run(() =>
             {
+                if (danmakuTrackToRemove >= 0)
+                {
+                    lock (_danmakuEngineGate)
+                    {
+                        try { engine.RemoveExternalSubtitle(danmakuTrackToRemove); } catch { }
+                    }
+                }
                 try { engine.Stop(); } catch { /* 可能已经停了 */ }
             });
         }

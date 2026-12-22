@@ -277,7 +277,7 @@ public sealed class VideoPreviewService
             var pos = session.Engine.Snapshot.TimePos;
             if (double.IsFinite(pos) && pos > 0 &&
                 VideoPreviewPolicy.ShouldLoop((long)Math.Round(pos * 1000.0)))
-                session.Engine.Seek(0, exact: true);
+                session.Engine.SeekAsync(0, exact: true);
         }
         catch { /* 切流/拆解瞬间读快照可能抛, 忽略即可 */ }
     }

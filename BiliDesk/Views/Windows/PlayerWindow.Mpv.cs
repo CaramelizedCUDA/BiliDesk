@@ -72,7 +72,8 @@ public partial class PlayerWindow
         {
             var e = _mpv;
             if (e == null || value < 0) return;
-            try { e.Seek(value / 1000.0, exact: true); } catch { }
+            // 异步 seek: 只把命令入队(按序执行), 不在 UI 线程等 mpv 核心锁/seek 落地。
+            try { e.SeekAsync(value / 1000.0, exact: true); } catch { }
         }
     }
 

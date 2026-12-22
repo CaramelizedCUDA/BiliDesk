@@ -1426,7 +1426,7 @@ public partial class PlayerWindow : FluentWindow
         nameof(_playUrlRefreshedAt), nameof(_errorRecoveryTried),
         // 弹幕
         nameof(_indexInLib), nameof(_audioStateLogged), nameof(_lastLaneCalcWidth),
-        nameof(_lastLaneCalcHeight),
+        nameof(_lastLaneCalcHeight), nameof(_danmakuTrackToRemoveOnClose),
         // 直播聊天列表的"跟随底部"开关: 每次换片源/换直播间都重新开始跟随
         nameof(_liveChatAutoScroll),
         // 「听视频」在这条片源上可不可用: 直播/本地没有独立音轨, 换片必须重算 ——
@@ -2378,8 +2378,14 @@ public partial class PlayerWindow : FluentWindow
             {
                 foreach (var kv in request.ExtraOptions) extraOptions[kv.Key] = kv.Value;
             }
-            var rc = engine.Load(request.Source, request.StartSeconds,
-                request.Referrer ?? MpvOptionsBuilder.DefaultReferrer, extraOptions);
+            int rc;
+            lock (_danmakuEngineGate)
+            {
+                // 与 DanmakuAss 后台队列的 sub-remove/sub-add 串行: 换片 Load 不会和旧代次弹幕轨交错,
+                // 避免旧字幕轨挂到新文件或误删新文件同号轨(闸门内只做这一次同步 Load, 不等待后台队列)。
+                rc = engine.Load(request.Source, request.StartSeconds,
+                    request.Referrer ?? MpvOptionsBuilder.DefaultReferrer, extraOptions);
+            }
             if (rc < 0)
             {
                 _playWatch = null;

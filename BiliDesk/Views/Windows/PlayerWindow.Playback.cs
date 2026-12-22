@@ -1234,7 +1234,9 @@ public partial class PlayerWindow : FluentWindow
     {
         try
         {
-            var f = _mpv?.ReadEstimatedFrameNumber() ?? -1;
+            // 读快照里由 mpv 事件线程维护的缓存(estimated-frame-number 是 observed 属性, time-pos 变化时
+            // 事件线程会刷新它); 不再每秒在 UI 心跳线程直读 mpv_get_property(加载/缓冲时可能等核心锁卡 UI)。
+            var f = EngineSnapshot?.EstimatedFrameNumber ?? -1;
             if (f < 0) return -1;
             return f > int.MaxValue ? int.MaxValue : (int)f;
         }

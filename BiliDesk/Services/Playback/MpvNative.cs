@@ -150,7 +150,14 @@ internal static class MpvNative
     [DllImport(Lib, CallingConvention = Cc)]
     private static extern int mpv_command(IntPtr ctx, IntPtr args);
 
-    public static int Command(IntPtr ctx, params string[] args)
+    [DllImport(Lib, CallingConvention = Cc)]
+    private static extern int mpv_command_async(IntPtr ctx, ulong replyUserdata, IntPtr args);
+
+    /// <summary>
+    /// 构造以 NULL 结尾的 UTF-8 argv, 调一次原生命令后无论成败都释放临时内存。
+    /// 把 marshalling 集中在这里, 同步 mpv_command 与异步 mpv_command_async 共用同一份布局。
+    /// </summary>
+    private static int InvokeWithArgv(string[] args, Func<IntPtr, int> invoke)
     {
         var ptrs = new IntPtr[args.Length + 1];
         try
@@ -161,7 +168,7 @@ internal static class MpvNative
             {
                 for (var i = 0; i < args.Length; i++) Marshal.WriteIntPtr(arr, i * IntPtr.Size, ptrs[i]);
                 Marshal.WriteIntPtr(arr, args.Length * IntPtr.Size, IntPtr.Zero);
-                return mpv_command(ctx, arr);
+                return invoke(arr);
             }
             finally { Marshal.FreeHGlobal(arr); }
         }
@@ -170,6 +177,17 @@ internal static class MpvNative
             foreach (var p in ptrs) if (p != IntPtr.Zero) Marshal.FreeCoTaskMem(p);
         }
     }
+
+    public static int Command(IntPtr ctx, params string[] args)
+        => InvokeWithArgv(args, arr => mpv_command(ctx, arr));
+
+    /// <summary>
+    /// 异步命令(标准 libmpv client API, mpv 0.42 可用): 只入队立即返回, 不等待 mpv 内核执行/核心锁。
+    /// 完成时内核会发 MPV_EVENT_COMMAND_REPLY(replyUserdata 原样带回); 同一 handle 上后续命令仍按调用顺序排队。
+    /// 只给 UI 线程的 seek 这类"发了就不用等结果"的操作用; 需要读回返回码的 loadfile 等仍走同步 Command。
+    /// </summary>
+    public static int CommandAsync(IntPtr ctx, ulong replyUserdata, params string[] args)
+        => InvokeWithArgv(args, arr => mpv_command_async(ctx, replyUserdata, arr));
 
     [DllImport(Lib, CallingConvention = Cc)]
     public static extern IntPtr mpv_wait_event(IntPtr ctx, double timeout);
