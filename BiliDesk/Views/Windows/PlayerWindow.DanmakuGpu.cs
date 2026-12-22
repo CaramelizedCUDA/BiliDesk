@@ -24,7 +24,7 @@ namespace BiliDesk.Views;
 ///   · 环境变量 BILIDESK_DANMAKU_ASS=1 强制旧 ASS(A/B 对比), 不走 GPU;
 ///   · BILIDESK_DANMAKU_WPF=1 仍强制 WPF(最先判断);
 ///   · BILIDESK_DANMAKU_GPU=0 或 BILIDESK_DANMAKU_GPU_OFF=1 关闭 GPU 覆盖层(回退 ASS);
-///   · BILIDESK_DANMAKU_GPU_ADAPTER=default 用系统默认适配器, 或按适配器名子串指定(默认优先 NVIDIA);
+///   · BILIDESK_DANMAKU_GPU_ADAPTER 默认(空)/default 用系统默认显示适配器; 或按适配器名子串指定(如 NVIDIA)，实测显示适配器 Present 更低;
 ///   · BILIDESK_DANMAKU_GPU_DIAG=1 每 2 秒写一行 [DanmakuGpuStats] 安全统计日志。
 /// GPU 初始化/渲染失败: 本次会话标记 Unavailable(只记一次安全日志), 自动回退 ASS(可用时)或 WPF。
 /// </summary>

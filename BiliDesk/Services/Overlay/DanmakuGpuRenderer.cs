@@ -199,15 +199,16 @@ internal sealed class DanmakuGpuRenderer
     }
 
     /// <summary>
-    /// 选择渲染适配器: 默认优先 NVIDIA 独显(把 mpv 留在 Intel 核显时两个 GPU 互不抢占渲染/显存带宽);
-    /// 环境变量 BILIDESK_DANMAKU_GPU_ADAPTER=default 用系统默认适配器; 其他值按适配器名子串匹配。
+    /// 选择渲染适配器: 默认用系统默认适配器(内屏 = Intel 核显, 与 DWM 同适配器, Present 无跨适配器拷贝;
+    /// 实测 NVIDIA 默认覆盖层 Present ~7.3ms/128-148fps, Intel 4.2-4.8ms/155-162fps, 同时 mpv 被默认优选到 RTX 5060);
+    /// 环境变量 BILIDESK_DANMAKU_GPU_ADAPTER=default 同默认; 其他非空值按适配器名子串匹配(例如 NVIDIA)。
     /// 返回 null 表示用系统默认适配器。
     /// </summary>
     private static IDXGIAdapter1? PickAdapter(out string pickedName)
     {
         pickedName = "";
         var want = (Environment.GetEnvironmentVariable("BILIDESK_DANMAKU_GPU_ADAPTER") ?? "").Trim();
-        if (string.Equals(want, "default", StringComparison.OrdinalIgnoreCase)) return null;
+        if (want.Length == 0 || string.Equals(want, "default", StringComparison.OrdinalIgnoreCase)) return null;
         IDXGIAdapter1? picked = null;
         try
         {
@@ -231,9 +232,7 @@ internal sealed class DanmakuGpuRenderer
                 }
                 // 0x1414 = Microsoft Basic Render Driver(WARP), 不作为硬件渲染设备。
                 var eligible = vendor != 0x1414;
-                var match = eligible && (want.Length > 0
-                    ? name.Contains(want, StringComparison.OrdinalIgnoreCase)
-                    : vendor == 0x10DE);
+                var match = eligible && name.Contains(want, StringComparison.OrdinalIgnoreCase);
                 if (match && picked == null)
                 {
                     picked = candidate;
