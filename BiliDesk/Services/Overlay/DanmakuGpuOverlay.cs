@@ -156,12 +156,19 @@ public sealed class DanmakuGpuOverlay : IDisposable
         _wake.Set();
     }
 
-    /// <summary>把覆盖层插到 aboveHwnd 的正下方(Z 序), 不移动/缩放/激活。aboveHwnd=Zero 时置顶。</summary>
+    /// <summary>
+    /// 把覆盖层放到 aboveHwnd 的正下方、其它兄弟之上(Z 序), 不移动/缩放/激活。aboveHwnd=Zero 时置顶。
+    /// 注意: 不能直接 SetWindowPos(_hwnd, aboveHwnd) —— 实测当 aboveHwnd 是 WPF 分层子窗(WS_EX_LAYERED)时该调用返回成功但不改变 Z 序，
+    /// 覆盖层会留在 HwndHost/Static 视频宿主之下被画面完全盖住。改为两阶段: 先覆盖层 HWND_TOP，再把 aboveHwnd(HWND_TOP) 放到它上方；
+    /// 两阶段都只改兄弟 Z 序，不激活窗口。SyncVideoOverlayWithVideoView 每次布局/起播都会重跑，控制栏/遮罩仍压在弹幕之上。
+    /// </summary>
     public void PlaceBelow(IntPtr aboveHwnd)
     {
         if (_disposed || _hwnd == IntPtr.Zero) return;
-        SetWindowPos(_hwnd, aboveHwnd, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
+        const uint flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
+        SetWindowPos(_hwnd, IntPtr.Zero, 0, 0, 0, 0, flags);
+        if (aboveHwnd != IntPtr.Zero && aboveHwnd != _hwnd)
+            SetWindowPos(aboveHwnd, IntPtr.Zero, 0, 0, 0, 0, flags);
     }
 
     /// <summary>读取渲染线程最近发布的统计快照(可能滞后最多 1 秒)。</summary>
