@@ -1,49 +1,63 @@
 # 高性能 GPU 选择（高刷新率专项）
 
-## 背景与已实测事实
+## 背景与实机证据
 
-- 主代理 WGC/perf-monitor 实测：默认 mpv `gpu-next` 在本机落到 **Intel UHD**，960×540 30fps 时该进程 3D 引擎占用约 **33%**（60fps 约 **59%**）；切到 **RTX 5060 Laptop** 后约 **1.5–3%**。WPF/桌面也使用 iGPU 时，mpv 会与 WPF/DWM 抢同一条 iGPU 渲染/拷贝管线。
-- 我在本 worktree 用独立 headless libmpv-0.42 探针（未启动真实 BiliDesk）实测：`gpu-api=d3d11`、`gpu-context=d3d11`、`d3d11-adapter=<adapter name>` 三个选项 `mpv_set_option_string` 均 rc=0；初始化后 `mpv_get_property_string("d3d11-adapter")` 能原样读回 `NVIDIA GeForce RTX 5060 Laptop GPU`。
-- 同一探针实测 `mpv_command_async(ctx, 42, ["show-text","probe"])` rc=0，并收到 `MPV_EVENT_COMMAND_REPLY`(id=5, replyUserdata=42, error=0)：③ 的异步 seek 所依赖的导出在本机 libmpv-2.dll 可用。
-- 本机适配器：`NVIDIA GeForce RTX 5060 Laptop GPU`、`Intel(R) UHD Graphics`、`OrayIddDriver Device`（虚拟显示）。
+- 主代理 perf-monitor / perf-probe 实测（同一视频 30fps ASS 弹幕，约同场景）：
+  - 默认（mpv 落 **Intel UHD**）：`frames.player.danmaku` p50=8.55ms / p95=18.35ms / >16.7ms 占 **9.5%**；`dispatcher.input@player.danmaku` p50=0.81 / p95=13.47 / p99=28.39 / max 53.13ms，>16.7ms 占 2.8%；GPU 引擎占用均值约 **35%**。
+  - `BILIDESK_MPV_ADAPTER=NVIDIA GeForce RTX 5060 Laptop GPU`：`frames.player.danmaku` p50=**6.18ms**（≈162fps）/ p95=13.0 / p99=16.63 / max 32.12ms，>16.7ms 仅 **0.97%**、>33ms=0；`dispatcher.input` p50=0.72 / p95=8.74 / p99=15.03 / max 28.1ms，>16.7ms 仅 0.6%；GPU 引擎 10s 均值 **10.27%**。日志 `[mpv] engine initialized ... gpuAdapter=NVIDIA GeForce RTX 5060 Laptop GPU optionFailures=[]`。
+- 结论：mpv 默认与 WPF/DWM 抢 iGPU 是真实交互卡顿根因之一。**现在默认行为 = 自动优选硬件独显**；`BILIDESK_MPV_ADAPTER=default|off|0` 可强制系统默认（本机 Intel UHD）做对照。
+- 本机独立 headless 探针实测：libmpv-0.42 接受 `gpu-api=d3d11`、`gpu-context=d3d11`、`d3d11-adapter=<适配器名>`（rc=0）且 `d3d11-adapter` 可原样读回；`mpv_command_async` 返回 rc=0 并收到 `COMMAND_REPLY(userdata=42, error=0)`。
+- 本机 DXGI 枚举（`DxgiAdapterEnumerator`，独立控制台实测）：
+  - `Intel(R) UHD Graphics` vendor=0x8086 dedicated≈128MB ×2 项
+  - `NVIDIA GeForce RTX 5060 Laptop GPU` vendor=0x10DE dedicated≈7899MB
+  - `Microsoft Basic Render Driver` vendor=0x1414 dedicated=0 software=True
+  - → 自动选择 **NVIDIA GeForce RTX 5060 Laptop GPU**。
 
-## A) 仅 mpv 指定 RTX（推荐先做 A/B 实验）
+## A) mpv 适配器选择（默认自动）
 
-环境变量（默认不设 = 原行为，系统自动选适配器，零改动）：
+选择规则（`GpuPreferencePolicy.ResolveAdapterOverride` / `SelectAutoAdapter`，纯逻辑已单测）：
 
+| `BILIDESK_MPV_ADAPTER` | 行为 |
+| --- | --- |
+| 未设置 / 空 / `auto` / `discrete` | 枚举 DXGI 适配器；过滤软件标记（DXGI `Flags & 2`）、`vendor == 0x1414`（Microsoft 基础渲染）、`DedicatedVideoMemory == 0`、空名；过滤后少于 2 块硬件适配器（单 GPU / 无独显）返回 null 保持系统默认；否则选 `DedicatedVideoMemory` 最大者（显存并列按名称 Ordinal、再按 VendorId 升序） |
+| `default` / `off` / `0` | 强制系统默认（本机 Intel UHD），不走自动选择 |
+| 其它非空值 | 作为显式 `d3d11-adapter` 名称原样生效 |
+
+- DXGI 枚举通过 `dxgi.dll` 的 `CreateDXGIFactory1` → `IDXGIFactory1.EnumAdapters1` → `IDXGIAdapter1.GetDesc1`（自写最小 COM 互操作，不新增 NuGet 依赖）；非 Windows/无 dxgi/COM 失败返回空表 → 自动路径返回 null 保持默认，不抛异常。
+- `ReadAdapterOverride()` 只在「未设/auto/discrete」时枚举 DXGI；**从不修改系统/用户设置**。
+- `EnsureMpvEngine`：有选中适配器时给 `MpvEngineConfig.ExtraOptions` 加 `gpu-api=d3d11`、`gpu-context=d3d11`、`d3d11-adapter=<名>`；若 `OptionFailures` 命中 `d3d11-adapter`/`gpu-api`/`gpu-context` 任一被拒，自动释放并去掉覆盖重建一次回退默认适配器（日志 `GPU adapter override rejected ... fallback auto adapter`）。
+- 诊断：`DiagnosticsState["GPU 偏好"]` 与 `player-debug.txt` 的 `[mpv] engine initialized ... gpuAdapter=<名或(auto)>`；强制系统默认时 `gpuAdapter=(auto)` 且不传适配器选项。
+- 仅影响播放器 mpv 实例；悬停预览为 libmpv 软件渲染（无 D3D 适配器），WPF/主界面仍使用系统默认（见 B 可选偏好）。
+
+运行对照（用于 perf-monitor / 探针）：
+
+```powershell
+# 自动优选独显（默认，可不设环境变量）
+$env:BILIDESK_PERF_PROBE = "1"
+# 强制系统默认（本机即 Intel UHD，对照 before）
+$env:BILIDESK_MPV_ADAPTER = "default"
+# 或显式指定
+$env:BILIDESK_MPV_ADAPTER = "NVIDIA GeForce RTX 5060 Laptop GPU"
 ```
-BILIDESK_MPV_ADAPTER=NVIDIA GeForce RTX 5060 Laptop GPU
-```
-
-实现（`GpuPreferencePolicy` + `PlayerWindow.EnsureMpvEngine`）：
-
-- 设置 `BILIDESK_MPV_ADAPTER` 时，给 `MpvEngineConfig.ExtraOptions` 加 `gpu-api=d3d11`、`gpu-context=d3d11`、`d3d11-adapter=<名>`；启动诊断里 `DiagnosticsState["GPU 偏好"]` 与 `player-debug.txt` 的 `[mpv] engine initialized ... gpuAdapter=...` 会记录实际使用值。
-- **失败回退自动**：若 `engine.OptionFailures` 命中 `d3d11-adapter`/`gpu-api`/`gpu-context` 任一被拒，立即释放并去掉覆盖重建一次（回退默认自动适配器），日志记 `GPU adapter override rejected ... fallback auto adapter`。
-- 仅影响播放器 mpv 实例；悬停预览是 libmpv 软件渲染（无 D3D 适配器），WPF/主界面仍走默认适配器。
-- 运行 `BilibiliDesk` 验证：设环境变量启动播放器 → 播放 960×540/1080p 30fps 视频，用 perf-monitor 看进程 GPU Engine 3D 占用与 UI 探测结果（dispatcher.input/render、frames.*、input_frame/*）；对照不设环境变量的默认。
 
 ## B) 整应用（含 WPF）偏好高性能 GPU：`UserGpuPreferences`
 
 Windows 每用户、按 exe 的 GPU 偏好：`HKCU\Software\Microsoft\DirectX\UserGpuPreferences`，值名 = exe 完整路径，数据 `GpuPreference=2;`（2 = 高性能；1 = 节能；删除值 = 恢复让 Windows 决定）。该设置对下一次启动的整个进程生效（WPF + mpv 都受影响）。
 
 - **默认不写**：`GpuPreferencePolicy.RecordDiagnostics()` 只读取并写 `DiagnosticsState["GPU 偏好"]`，不修改任何全局/用户设置。
-- 可逆设置请显式运行（先备份原值；`tools/gpu-preference.ps1` 会打印 Previous 值）：
+- 可逆设置为显式操作（`tools/gpu-preference.ps1` 打印 Previous 值；本机当前查无 BiliDesk 条目）：
 
 ```powershell
-# 查看当前 BiliDesk 相关条目（只读）
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\gpu-preference.ps1 -Action Show
-# 设置当前测试用 BiliDesk.exe 为高性能（先用 -ExePath 指向你的测试构建）
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\gpu-preference.ps1 -Action SetHigh -ExePath <BiliDesk.exe 完整路径>
-# 恢复默认（删除该 exe 条目）
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\gpu-preference.ps1 -Action Remove -ExePath <BiliDesk.exe 完整路径>
 ```
 
-- 也可以直接在「设置 → 系统 → 屏幕 → 显示卡 → 添加桌面应用 → 选项 → 高性能」里点选，效果相同、可用图形界面撤销。
-- 实测前请确认注册表里该 exe 原本没有条目（脚本 `-Action Show` 可见）；有的话先记下原值，验证完恢复原值而不是直接删除。
-- 说明：`UserGpuPreferences` 是否会同时把 WPF 的 D3D9/软件分层窗口路径切到独显，取决于驱动/WPF 版本；WPF 的 `AllowsTransparency=true` 分层窗口本身仍走软件渲染路径（见 `UiRenderDiagnostics`），所以 B 可能主要改善 mpv 与 DWM 合成，需以 perf-monitor 实测为准。
+- 也可在「设置 → 系统 → 屏幕 → 显示卡 → 添加桌面应用 → 选项 → 高性能」点选，图形界面撤销。
+- 说明：WPF 的 `AllowsTransparency=true` 分层窗口本身仍走软件渲染路径（见 `UiRenderDiagnostics`），B 主要可能改善 mpv 与 DWM 合成，需以 perf-monitor 实测为准；A 已由主代理实机验证有效。
 
-## 还没做/需主代理实机确认
+## 尚未验证
 
-- 我没有启动真实 BiliDesk，因此 A/B 两种方式对真实播放器的 GPU Engine 占用、UI 调度延迟和帧节奏的改善幅度需主代理实测（before: 默认 Intel；A: `BILIDESK_MPV_ADAPTER`；B: 可选注册表偏好）。
-- `d3d11-adapter` 选项被 mpv 接受并回读已实测；真实 `vo=gpu-next` 创建 D3D11 交换链时是否一定按该名选定独显、以及驱动缺失时的运行时回退行为，需要真实播放器 + perf-monitor 确认（失败回退针对的是选项被拒的构建/驱动）。
-- 未实现自动枚举 DXGI 适配器并按显存挑选：需要更多 COM 互操作且难以无 GPU 单测，先提供显式适配器名（本机已知）+ Windows 整应用偏好；`BILIDESK_MPV_ADAPTER` 可在部署脚本里按机器填写。
+- 自动选择路径（默认 NVIDIA）与 `default/off/0` 对照的实机结果需主代理在集成分支重建后复测；DXGI 枚举/选择规则已在开发机独立控制台 + 单测验证，mpv 适配器选项由主代理实机验证。
+- 选项被拒的失败回退分支仅单测覆盖判定逻辑；真实驱动拒绝场景未构造。
+- 真实 `vo=gpu-next` 创建 D3D11 交换链时是否始终按 `d3d11-adapter` 名称选定（主代理日志 `gpuAdapter=...` + GPU 引擎占用已验证有效）。

@@ -11,11 +11,14 @@ namespace BiliDesk.Services.Playback;
 /// 背景：本机实测 mpv gpu-next 默认落到 Intel UHD，和 WPF/DWM 共用同一 iGPU 的渲染/拷贝管线，
 /// 960×540 30fps 就能让该进程 3D 引擎占用 ~33%；切到 RTX 5060 后降到 ~1.5–3%。
 ///
-/// 两条可选路径（默认都不改变系统/用户设置）：
-///   A) mpv 适配器覆盖：环境变量 BILIDESK_MPV_ADAPTER=适配器名(如 "NVIDIA GeForce RTX 5060 Laptop GPU")。
-///      引擎在 ExtraOptions 里加 gpu-api=d3d11 / gpu-context=d3d11 / d3d11-adapter=<名>；
-///      本机 libmpv 0.42 实测(独立 headless 探针)三个选项均 rc=0 且 d3d11-adapter 可读回；
-///      若某些驱动/构建拒绝其中任一项(OptionFailures 命中)，EnsureMpvEngine 会自动去掉覆盖重建一次（失败回退默认适配器）。
+/// 两条路径（都不修改系统/用户设置）：
+///   A) mpv 适配器覆盖（默认 = 自动优选独显）：未设/空/auto/discrete 时，枚举 DXGI 适配器，
+///      过滤纯软件/微软基础渲染(vendor=0x1414)/显存为 0，排除单 GPU/无独显后选
+///      DedicatedVideoMemory 最大者作为 d3d11-adapter；枚举失败/无独显/单 GPU 返回 null 保持默认。
+///      BILIDESK_MPV_ADAPTER=default|off|0 强制系统默认(本机 Intel UHD，用于 A/B 对照)；
+///      其它非空值按显式适配器名生效。引擎在 ExtraOptions 里加 gpu-api=d3d11 / gpu-context=d3d11 /
+///      d3d11-adapter=<名>；本机 libmpv 0.42 实测三个选项均 rc=0 且可读回；若某些驱动/构建拒绝
+///      其中任一项(OptionFailures 命中)，EnsureMpvEngine 会自动去掉覆盖重建一次（失败回退默认适配器）。
 ///   B) 整个应用(含 WPF)偏好高性能 GPU：Windows 的 HKCU\Software\Microsoft\DirectX\UserGpuPreferences，
 ///      值名 = BiliDesk.exe 完整路径，数据 = "GpuPreference=2;"（2=高性能，1=节能）。
 ///      这是每用户、按 exe 的持久设置，不由本类自动写入；用 docs/gpu-preference.md 的可逆命令/脚本显式设置。
@@ -23,13 +26,93 @@ namespace BiliDesk.Services.Playback;
 public static class GpuPreferencePolicy
 {
     public const string AdapterEnv = "BILIDESK_MPV_ADAPTER";
+    public const string AutoToken = "auto";
+    public const string DiscreteToken = "discrete";
+    public const string ForceDefaultToken = "default";
     public const string UserGpuPreferencesRegistryPath = @"Software\Microsoft\DirectX\UserGpuPreferences";
     public const int GpuPreferencePowerSaving = 1;
     public const int GpuPreferenceHighPerformance = 2;
 
-    /// <summary>读环境变量里的适配器覆盖(空/空白视为未设置)。</summary>
+    /// <summary>
+    /// 解析当前进程要用的 mpv 适配器覆盖(默认自动优选独显):
+    ///   · 未设/空/auto/discrete → SelectAutoAdapter(DXGI 枚举结果)；
+    ///   · default/off/0 → null(强制系统默认，本机即 Intel UHD)；
+    ///   · 其它值 → 显式适配器名原样生效。
+    /// 仅在需要自动选择时才枚举 DXGI；枚举失败/异常返回空表 → null 保持默认。
+    /// </summary>
     public static string? ReadAdapterOverride()
-        => NormalizeAdapter(Environment.GetEnvironmentVariable(AdapterEnv));
+    {
+        var raw = Environment.GetEnvironmentVariable(AdapterEnv);
+        IReadOnlyList<GpuAdapterCandidate>? adapters = null;
+        if (string.IsNullOrWhiteSpace(raw) || IsAutoToken(raw))
+        {
+            try { adapters = DxgiAdapterEnumerator.TryEnumerate(); }
+            catch { adapters = null; }
+        }
+        return ResolveAdapterOverride(raw, adapters);
+    }
+
+    public static bool IsForceDefaultToken(string? token)
+    {
+        if (string.IsNullOrWhiteSpace(token)) return false;
+        var v = token!.Trim();
+        return v == "0"
+            || string.Equals(v, ForceDefaultToken, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(v, "off", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsAutoToken(string? token)
+    {
+        if (string.IsNullOrWhiteSpace(token)) return true;
+        var v = token!.Trim();
+        return string.Equals(v, AutoToken, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(v, DiscreteToken, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 纯决策: 环境变量原文 + 已枚举适配器 → mpv 适配器覆盖(null=保持系统默认)。
+    /// 显式名称不需要枚举结果; auto/default 路径的枚举结果可为 null(视为枚举失败)。
+    /// </summary>
+    public static string? ResolveAdapterOverride(string? envValue, IEnumerable<GpuAdapterCandidate>? adapters)
+    {
+        if (string.IsNullOrWhiteSpace(envValue)) return SelectAutoAdapter(adapters);
+        var v = envValue!.Trim();
+        if (IsForceDefaultToken(v)) return null;
+        if (string.Equals(v, AutoToken, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(v, DiscreteToken, StringComparison.OrdinalIgnoreCase))
+            return SelectAutoAdapter(adapters);
+        return v;
+    }
+
+    /// <summary>
+    /// 纯选择规则: 过滤纯软件(DXGI flags Software)/微软基础渲染(vendor 0x1414)/显存为 0/无名项；
+    /// 过滤后不足 2 块硬件适配器(单 GPU 或无独显)返回 null 保持默认；否则选 DedicatedVideoMemory 最大者，
+    /// 显存相同按名称(Ordinal)再按 VendorId 升序保证结果确定。
+    /// </summary>
+    public static string? SelectAutoAdapter(IEnumerable<GpuAdapterCandidate>? adapters)
+    {
+        if (adapters == null) return null;
+        var hardware = new List<GpuAdapterCandidate>();
+        foreach (var a in adapters)
+        {
+            if (string.IsNullOrWhiteSpace(a.Name)) continue;
+            if (a.IsSoftware) continue;
+            if (a.VendorId == DxgiAdapterEnumerator.MicrosoftVendorId) continue;
+            if (a.DedicatedVideoMemory == 0) continue;
+            hardware.Add(a);
+        }
+        // 单 GPU / 无独显(过滤后不足两块硬件适配器): 返回 null 保持系统默认。
+        if (hardware.Count < 2) return null;
+        hardware.Sort((x, y) =>
+        {
+            var c = y.DedicatedVideoMemory.CompareTo(x.DedicatedVideoMemory);
+            if (c != 0) return c;
+            c = string.CompareOrdinal(x.Name, y.Name);
+            if (c != 0) return c;
+            return x.VendorId.CompareTo(y.VendorId);
+        });
+        return hardware[0].Name;
+    }
 
     public static string? NormalizeAdapter(string? adapter)
     {
