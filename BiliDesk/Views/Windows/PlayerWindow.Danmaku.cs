@@ -351,6 +351,8 @@ public partial class PlayerWindow : FluentWindow
     private long? HitDanmakuTimestamp(Point pointInVideoArea)
     {
         if (_closing || _isLive || VideoAreaRoot == null) return null;
+        // GPU 覆盖层接管: 按 GPU 排轨(几何 DIP)与 GPU 媒体时钟现算(与屏幕位置同一时间源)。
+        if (_danmakuGpu.Active) return HitDanmakuGpuTimestamp(pointInVideoArea);
         // ASS 弹幕后端接管时没有任何 WPF 弹幕元素/_flying: 命中改用排轨元数据按当前媒体时间现算。
         if (_danmakuAss.Active) return HitDanmakuAssTimestamp(pointInVideoArea);
         if (_flying.Count == 0) return null;
@@ -1174,6 +1176,8 @@ public partial class PlayerWindow : FluentWindow
         _dmClockRunning = true;
         // 若之前在暂停态解绑过逐帧推进器(见 OnDanmakuRendering), 校准把时钟重新立起来后要挂回去。
         EnsureDanmakuRenderLoop();
+        // 覆盖层弹幕(若启用)共用同一媒体时钟镜像: 每帧由渲染线程按真实经过时间外推, 不随 4Hz 校准跳动。
+        SyncDanmakuGpuClock();
     }
 
     /// <summary>
@@ -1230,6 +1234,7 @@ public partial class PlayerWindow : FluentWindow
         // 暂停时时钟冻结, OnDanmakuRendering 会把自己从 CompositionTarget.Rendering 解绑;
         // 恢复时必须重新挂上, 否则在飞的弹幕会停在原地一动不动。
         if (running) EnsureDanmakuRenderLoop();
+        SyncDanmakuGpuClock();
     }
 
     /// <summary>
@@ -1249,6 +1254,7 @@ public partial class PlayerWindow : FluentWindow
         _dmClockMedia = DanmakuClock();
         _dmClockStamp = _dmWatch.ElapsedMilliseconds;
         _dmClockRate = newRate > 0 ? newRate : 1.0;
+        SyncDanmakuGpuClock();
     }
 
     /// <summary>屏幕上正在飞的一条弹幕</summary>

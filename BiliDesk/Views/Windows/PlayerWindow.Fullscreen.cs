@@ -632,6 +632,8 @@ public partial class PlayerWindow : FluentWindow
             }
         }
         catch { /* 外观修复失败不影响播放 */ }
+        // 覆盖层(弹幕)跟随同一显隐状态: 详情栏展开/全屏/铺满/小窗切换时与 ForegroundWindow 同进同退。
+        SetDanmakuGpuRequestedVisible(!hide);
     }
 
     /// <summary>

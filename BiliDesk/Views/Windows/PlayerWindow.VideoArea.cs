@@ -500,6 +500,8 @@ public partial class PlayerWindow : FluentWindow
 
             var flags = SwpNoActivate | SwpNoCopyBits | (bringToTop ? 0 : SwpNoZOrder);
             SetWindowPos(overlayHwnd, IntPtr.Zero, x, y, w, h, flags);
+            // GPU 弹幕覆盖层紧跟同一个视频区矩形, 并插在 ForegroundWindow 正下方(位于视频之上、控制栏/遮罩之下)。
+            SyncDanmakuGpuGeometryAndZ(bringToTop);
         }
         catch { /* 可视树正在拆解或切换显示器时跳过, 下一次布局/DPI 事件会再同步 */ }
     }

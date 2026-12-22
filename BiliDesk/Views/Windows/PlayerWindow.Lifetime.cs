@@ -81,6 +81,8 @@ public partial class PlayerWindow : FluentWindow
             StopDanmakuClock();
             // 移除弹幕 ASS 字幕轨、停防抖、删缓存文件(在引擎释放之前做; 之后拆解顺序不受影响)。
             DisposeDanmakuAssOnClose();
+            // 停 GPU 弹幕覆盖层: 停后台渲染线程、释放 DComp/窗口与 D3D 设备(不依赖引擎/播放链路)。
+            DisposeDanmakuGpuOnClose();
 
             // 立刻停掉声音: 真正的 Stop() 会阻塞约 1 秒, 只能丢到后台线程去做(见 TeardownAndCloseAsync),
             // 而 Hide() 之后窗口已经看不见了、音频却还在播, 听起来就是"关掉后余音半秒"。

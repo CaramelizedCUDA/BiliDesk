@@ -984,6 +984,8 @@ public partial class PlayerWindow : FluentWindow
         QualityList?.Items.Clear();
         // 换片先作废/清理上一条的 ASS 弹幕后端状态(旧文件/旧轨由 mpv 在换文件时卸载; 这里不发 sub-remove)。
         ResetDanmakuAssForNewMedia();
+        // GPU 覆盖层弹幕: 作废在途排轨、隐藏/清空场景, 允许新片重新尝试 GPU 后端。
+        ResetDanmakuGpuForNewMedia();
         _danmaku.Clear();
         _danmakuRaw.Clear();
         // 本机发出去的弹幕属于"上一条视频": 不清的话, 新片的同一时间点会冒出上一片的"我"弹幕

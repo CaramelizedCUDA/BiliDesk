@@ -79,21 +79,19 @@ public partial class PlayerWindow
     /// <summary>当前是否满足走 ASS 弹幕轨的条件(纯状态判断, 不发起生成)。</summary>
     private bool CanUseDanmakuAss(out string reason)
     {
-        reason = "";
-        if (_closing) { reason = "closing"; return false; }
+        // GPU 覆盖层优先(未强制 ASS/WPF 且 GPU 没被标 Unavailable): GPU 接管时 ASS 字幕轨不生成/不挂载。
+        if (CanUseDanmakuGpu(out _)) { reason = "gpu"; return false; }
+        if (!CanUseDanmakuOverlayCommon(out reason)) return false;
         if (_danmakuAss.Unavailable) { reason = "unavailable"; return false; }
         if (DanmakuAssDisabledByEnv()) { reason = "env-wpf"; return false; }
-        if (!_danmakuOn) { reason = "disabled"; return false; }
-        if (_isLive) { reason = "live"; return false; }
-        if (_isListenMode) { reason = "listen"; return false; }
-        // 胶囊底衬(半透明圆角底 + 内边距变化)在 ASS 里无法精确还原, 按约定自动回退 WPF。
-        if (_danmakuPill) { reason = "pill"; return false; }
-        if (_mpv == null) { reason = "no-mpv"; return false; }
         return true;
     }
 
-    /// <summary>ASS 后端是否处于优选状态(DispatchDanmaku / 发送弹幕用它决定不创建 WPF 元素)。</summary>
-    private bool PreferDanmakuAssBackend() => _danmakuOn && CanUseDanmakuAss(out _);
+    /// <summary>
+    /// 是否由覆盖层后端(GPU 覆盖层或旧 ASS 字幕轨, 按优先级)接管弹幕显示。
+    /// DispatchDanmaku / 发送弹幕用它决定不创建 WPF 元素; 名字沿用历史入口。
+    /// </summary>
+    private bool PreferDanmakuAssBackend() => _danmakuOn && (CanUseDanmakuGpu(out _) || CanUseDanmakuAss(out _));
 
     private void LogDanmakuAss(int events, int chars, long generatedMs, bool applied, string reason)
     {
@@ -165,6 +163,21 @@ public partial class PlayerWindow
     private void RequestDanmakuAssRefresh(bool immediate = false)
     {
         if (_closing) return;
+        if (CanUseDanmakuGpu(out _))
+        {
+            // GPU 覆盖层接管: 作废/停止在途 ASS 生成与防抖, 摘掉可能残留的自有 ASS 字幕轨(不动其它字幕轨),
+            // 再把数据/设置/尺寸变化交给 GPU 后端重建时间轴场景。
+            _danmakuAss.Gen++;
+            _danmakuAss.Dirty = false;
+            _danmakuAss.Generating = false;
+            StopDanmakuAssDebounce();
+            if (_danmakuAss.TrackId >= 0 || _danmakuAss.FilePath.Length > 0)
+                RemoveDanmakuAssTrackCore();
+            _danmakuAss.Active = false;
+            RequestDanmakuGpuRefresh(immediate);
+            return;
+        }
+        DisarmDanmakuGpu();
         if (!CanUseDanmakuAss(out _))
         {
             DisarmDanmakuAss();
@@ -215,7 +228,10 @@ public partial class PlayerWindow
             RemoveDanmakuAssTrackCore();
         _danmakuAss.Active = false;
         if (wasActive && !_closing && _mpv != null)
-            ActivateWpfDanmakuFallback();
+        {
+            if (CanUseDanmakuGpu(out _)) RequestDanmakuGpuRefresh(immediate: true);
+            else ActivateWpfDanmakuFallback();
+        }
     }
 
     // ------------------------------------------------------------ 引擎调用后台串行队列
@@ -396,6 +412,8 @@ public partial class PlayerWindow
     private void OnDanmakuAssPlaybackReady()
     {
         if (_closing || _isLive || _isListenMode) return;
+        if (CanUseDanmakuGpu(out _)) { OnDanmakuGpuPlaybackReady(); return; }
+        if (_danmakuGpu.Active) DisarmDanmakuGpu();
         if (!CanUseDanmakuAss(out _)) return;
         // 已挂且同片: 再核对轨道真的还在(同片重载媒体/退出聆听后旧轨已被 mpv 卸载, 必须重建)。
         // 节流: PLAYBACK_RESTART 在每次 seek/解除暂停后都会来, 1.5s 内不重复读 track-list(20+ 次原生属性读)。
@@ -436,6 +454,8 @@ public partial class PlayerWindow
     private void OnDanmakuAssViewportChanged()
     {
         if (_closing) return;
+        if (CanUseDanmakuGpu(out _)) { OnDanmakuGpuViewportChanged(); return; }
+        if (_danmakuGpu.Active) DisarmDanmakuGpu();
         if (!CanUseDanmakuAss(out _)) return;
         if (!_danmakuAss.Active && !_danmakuAss.Generating && !_danmakuAss.Dirty) return;
         RequestDanmakuAssRefresh(immediate: false);
