@@ -166,6 +166,16 @@ public static class WheelScroll
 
     private static bool _installed;
     private static bool _renderingHooked;
+    private static bool _clockHeld;
+
+    /// <summary>按 Active 是否非空同步高刷新渲染时钟(见 RenderClock): 滚动开始 Acquire, 全部停稳 Release。</summary>
+    private static void UpdateRenderClock()
+    {
+        var need = Active.Count > 0;
+        if (need == _clockHeld) return;
+        _clockHeld = need;
+        if (need) RenderClock.Acquire(); else RenderClock.Release();
+    }
     private static long _lastTick;
 
     public static void Install()
@@ -228,6 +238,7 @@ public static class WheelScroll
 
         if (!Active.Contains(sv)) Active.Add(sv);
         EnsureRendering();
+        UpdateRenderClock();
 
         e.Handled = true;
     }
@@ -253,6 +264,7 @@ public static class WheelScroll
     /// </summary>
     private static void PushOffset(ScrollViewer sv, double offset)
     {
+        ScrollDiag.Note("pushcall", offset, 0);
         SetCurrentOffset(sv, offset);
         SetPushing(sv, true);
         try { sv.ScrollToVerticalOffset(offset); }
@@ -327,9 +339,11 @@ public static class WheelScroll
             }
 
             SetVelocity(sv, newVelocity);
+            ScrollDiag.Note("push", next, dt * 1000.0);
             PushOffset(sv, next);
         }
 
+        UpdateRenderClock();
         if (Active.Count == 0)
         {
             CompositionTarget.Rendering -= OnRendering;
@@ -414,6 +428,7 @@ public static class WheelScroll
     {
         SetAnimating(sv, false);
         Active.Remove(sv);
+        UpdateRenderClock();
         SetCurrentOffset(sv, actual);
         SetTargetOffset(sv, actual);
         SetVelocity(sv, 0);

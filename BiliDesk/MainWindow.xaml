@@ -136,6 +136,14 @@
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
+        <!-- 高刷新渲染时钟保持器(见 Helpers/RenderClock): 动画元素被同色不透明层完全覆盖, 不可见也不可命中;
+             只在滚动/自定义 Rendering 动画运行期间显示, 结束后折叠, 空闲零开销。 -->
+        <Grid x:Name="RenderClockHost" Width="6" Height="6" HorizontalAlignment="Left" VerticalAlignment="Top"
+              IsHitTestVisible="False" Visibility="Collapsed">
+            <Rectangle x:Name="RenderClockDot" Width="6" Height="6" Fill="{DynamicResource AppBackgroundBrush}" />
+            <Border Background="{DynamicResource AppBackgroundBrush}" />
+        </Grid>
+
         <!-- ============ 左侧导航栏(通高) ============ -->
         <!-- 轨宽 72: 参考 B 站官方桌面端的紧凑竖栏(图标 + 11px 文字), 原 96 明显偏宽。 -->
         <Border x:Name="NavRail" Grid.Column="0" Width="72"

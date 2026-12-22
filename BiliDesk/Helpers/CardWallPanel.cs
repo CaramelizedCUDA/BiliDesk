@@ -123,7 +123,7 @@ public class CardWallPanel : Panel
             {
                 ReleaseOffscreenCovers();
                 // 页面/tab 被隐藏: 滚动缓存没有意义了, 立刻撤掉(不能把位图缓存留在隐藏页上占显存)。
-                ClearScrollCache();
+                DropAllCardCaches();
                 // 隐藏超过一小会儿后, 把**视口那一屏**也放掉 —— 隐藏页/隐藏 tab 不需要
                 // 常驻任何封面(内存优先, 回来时再按可见带补, 见 Cover.Restore)。
                 ScheduleFullReleaseWhenHidden();
@@ -665,7 +665,7 @@ public class CardWallPanel : Panel
         // 待收的内存回收跟着墙一起停: 墙被摘掉(页面销毁)后不该再排 GC
         _trimIdleTimer?.Stop();
         _trimPending = false;
-        ClearScrollCache();
+        DropAllCardCaches();
         StopCoverHeartbeat();
     }
 
@@ -702,14 +702,11 @@ public class CardWallPanel : Panel
         // 记下用户正在滚的时刻: 封面释放引发的强制 GC 必须等滚动停下来再做
         // (见 RequestTrimWhenIdle —— 滚动中触发 gen2 GC 正是"卡一下"的来源)。
         _lastCoverScrollTick = Environment.TickCount64;
-        // 纵向滚动期间给视口内卡片临时挂 BitmapCache(见 ScrollCachePolicy):
-        // 滚动帧只平移已栅格化的位图, 停手后由计时器撤掉恢复实时渲染。
         if (e.VerticalChange != 0)
         {
+            ScrollDiag.Note("applied", ((ScrollViewer)sender).VerticalOffset, e.VerticalChange);
             // 只有纵向滚动偏移真的变化才算 main.scroll; 初始布局/内容增减(ExtentHeightChange)不算滚动。
             PerfProbe.NoteMainScroll();
-            _lastScrollCacheTick = _lastCoverScrollTick;
-            ApplyScrollCache();
         }
         // 只有纵向偏移/视口变化才影响可见带; 内容高度变化(分帧填充)也要重扫
         if (e.VerticalChange == 0 && e.ViewportHeightChange == 0 &&
@@ -717,118 +714,106 @@ public class CardWallPanel : Panel
         QueueCoverWindow();
     }
 
-    // ------------------------------------------------------------ 滚动期位图缓存
-
-    /// <summary>最近一次纵向滚动的时刻(TickCount64; 0 = 最近没有滚动)。见 ScrollCachePolicy。</summary>
-    private long _lastScrollCacheTick;
-
-    /// <summary>被我们挂上 BitmapCache 的卡片容器(只撤自己设的, 不动样式/别处设的缓存)。</summary>
-    private readonly List<UIElement> _scrollCached = new();
-
-    /// <summary>滚动停手后负责撤缓存的计时器(只在缓存生效期间运行)。</summary>
-    private DispatcherTimer? _scrollCacheTimer;
-
-    /// <summary>滚动期缓存的撤销检查间隔(毫秒)。比 HoldMs 小, 停手后最多多等一拍。</summary>
-    private const int ScrollCacheCheckMs = 60;
+    // ------------------------------------------------------------ 卡片渲染位图缓存(持久 + 有界)
 
     /// <summary>
-    /// 滚动中给视口内的卡片挂上 BitmapCache, 并把已经滚出视口(或用户正悬停)的卡片撤掉。
-    /// 只在有卡片进出视口时才动 CacheMode: 扫描每 150ms 一次, 已缓存的卡片不会被反复赋值。
-    /// 容器上原本已有 CacheMode(样式/别处设的)一律不碰。
+    /// 已由本面板确认挂上卡片渲染缓存的容器(只登记容器; 真正挂/撤 BitmapCache 的是 VideoCard 的 Root)。
+    /// 挂 Root 而不是容器: 入场淡入(UserControl.Opacity)作用在缓存外层, 不触发整卡重建。
     /// </summary>
-    private void ApplyScrollCache()
-    {
-        var visible = _lastVisible;
-        for (var i = _scrollCached.Count - 1; i >= 0; i--)
-        {
-            var el = _scrollCached[i];
-            // 离开视口 / 用户开始悬停: 撤缓存, 让悬停缩放与预览继续走实时重绘。
-            if (el is FrameworkElement fe && (!visible.Contains(fe) || fe.IsMouseOver))
-            {
-                el.ClearValue(CacheModeProperty);
-                _scrollCached.RemoveAt(i);
-            }
-        }
-        foreach (var fe in visible)
-        {
-            if (fe.IsMouseOver || fe.CacheMode != null) continue;
-            // 还在等封面解码/淡入的卡片不进缓存: 位图未到就缓存等于把占位色固化下来,
-            // 淡入动画也会每帧逼着缓存重建。等封面贴好(或后面显式通知)后的下一轮扫描再纳入。
-            if (HasMissingCover(fe)) continue;
-            AttachScrollCache(fe);
-            _scrollCached.Add(fe);
-        }
+    private readonly List<UIElement> _cardCacheHolders = new();
 
-        if (_scrollCached.Count == 0) return;
-        if (_scrollCacheTimer == null)
-        {
-            _scrollCacheTimer = new DispatcherTimer(DispatcherPriority.Background)
-            {
-                Interval = TimeSpan.FromMilliseconds(ScrollCacheCheckMs),
-            };
-            _scrollCacheTimer.Tick += OnScrollCacheTimerTick;
-        }
-        if (!_scrollCacheTimer.IsEnabled) _scrollCacheTimer.Start();
+    /// <summary>容器 → 它模板里的 VideoCard(首次找到后缓存; 同一容器的模板根不变)。</summary>
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<UIElement, Views.Controls.VideoCard> _cardCacheLookup = new();
+
+    private Views.Controls.VideoCard? CardOf(UIElement container)
+    {
+        if (_cardCacheLookup.TryGetValue(container, out var cached)) return cached;
+        var found = FindVideoCard(container, 4);
+        if (found != null) _cardCacheLookup.Add(container, found);
+        return found;
     }
 
-    private void OnScrollCacheTimerTick(object? sender, EventArgs e)
+    private static Views.Controls.VideoCard? FindVideoCard(DependencyObject root, int depth)
     {
-        // 还在滚(或者刚滚完还没到停手窗口): 下一拍再看。
-        if (ScrollCachePolicy.ShouldHold(Environment.TickCount64, _lastScrollCacheTick)) return;
-        ClearScrollCache();
-    }
-
-    /// <summary>按元素当前 DPI 给它挂一份新的位图缓存(调用方负责记入 _scrollCached)。</summary>
-    private static void AttachScrollCache(FrameworkElement fe)
-    {
-        var dpi = VisualTreeHelper.GetDpi(fe);
-        fe.CacheMode = new BitmapCache
+        if (root is Views.Controls.VideoCard card) return card;
+        if (depth <= 0) return null;
+        var n = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < n; i++)
         {
-            RenderAtScale = ScrollCachePolicy.RenderAtScale(dpi.DpiScaleX, dpi.DpiScaleY),
-            SnapsToDevicePixels = false,
-        };
+            var found = FindVideoCard(VisualTreeHelper.GetChild(root, i), depth - 1);
+            if (found != null) return found;
+        }
+        return null;
     }
 
     /// <summary>
-    /// 封面刚被异步贴上/放掉: 若它所在的卡片此刻正被滚动期位图缓存覆盖, 立刻把那一张卡的缓存重挂一遍。
-    ///
-    /// WPF 在可视内容变化时会自行让 BitmapCache 失效, 这里再显式重建一次作为防线:
-    /// 新进视口时还在解码的封面异步回来(或离屏释放回到占位色)后, 绝不让缓存停在旧图/占位色上。
-    /// 只在滚动缓存生效期间做(平时 _scrollCached 为空, 直接返回, 零开销)。
+    /// 给「封面已经贴好且淡入结束、鼠标不在上面」的卡片挂渲染缓存。
+    /// 封面还在解码/淡入(240ms)的卡片先不挂: 淡入每帧改 Opacity 会把整卡缓存每帧作废重建, 反而更慢。
     /// </summary>
-    internal void InvalidateScrollCacheFor(DependencyObject coverBorder)
+    private void EnsureCardCache(FrameworkElement fe)
     {
-        if (_scrollCached.Count == 0) return;
-        try
+        if (fe.Visibility != Visibility.Visible || fe.IsMouseOver) return;
+        var card = CardOf(fe);
+        if (card == null) return;
+        if (card.HasRenderCache)
         {
-            DependencyObject? cur = coverBorder;
-            while (cur != null)
-            {
-                if (cur is FrameworkElement fe && _scrollCached.Contains(fe))
-                {
-                    // 先置空再挂新实例: 丢弃旧缓存位图, 下一帧按当前(新)内容重建。
-                    fe.CacheMode = null;
-                    AttachScrollCache(fe);
-                    return;
-                }
-                cur = VisualTreeHelper.GetParent(cur);
-            }
+            // 悬停结束后 VideoCard 会自行恢复缓存: 这里补登记, 让离屏回收能管到它。
+            if (!_cardCacheHolders.Contains(fe)) _cardCacheHolders.Add(fe);
+            return;
         }
-        catch
+        var borders = CacheCoverBorders(fe);
+        if (borders.Length == 0) return;
+        foreach (var b in borders)
         {
-            // 可视树正在拆/重建: 下一轮扫描会收敛, 不影响正确性。
+            // 淡入中(动画值实时变化)先不挂: 等收尾再挂; 悬停/编辑态由 CanAttach 统一判
+            if (!CardCachePolicy.CanAttach(true, fe.IsMouseOver, card.Selectable, Cover.HasImage(b), b.Opacity)) return;
+        }
+        card.EnsureRenderCache();
+        if (card.HasRenderCache && !_cardCacheHolders.Contains(fe)) _cardCacheHolders.Add(fe);
+    }
+
+    /// <summary>
+    /// 离视口很远的卡片释放渲染缓存(保留视口上下约 4 屏): 内存有界, 不主动 GC;
+    /// 走回保留带时下一轮扫描重新挂(多一次栅格化, 换长期有界)。
+    /// </summary>
+    private void TrimCardCaches(double viewportTop, double viewport, double panelTop)
+    {
+        if (_cardCacheHolders.Count == 0) return;
+        var (keepTop, keepBottom) = CardCachePolicy.RetainBand(viewportTop, viewport, panelTop);
+        for (var k = _cardCacheHolders.Count - 1; k >= 0; k--)
+        {
+            var fe = _cardCacheHolders[k];
+            if (fe is not FrameworkElement el || el.Visibility == Visibility.Collapsed)
+            {
+                CardOf(fe)?.DropRenderCache();
+                _cardCacheHolders.RemoveAt(k);
+                continue;
+            }
+            var idx = InternalChildren.IndexOf(el);
+            if (idx < 0 || idx >= _arrangeY.Count || idx >= _arrangeBottom.Count)
+            {
+                CardOf(fe)?.DropRenderCache();
+                _cardCacheHolders.RemoveAt(k);
+                continue;
+            }
+            var top = panelTop + _arrangeY[idx];
+            var bottom = panelTop + _arrangeBottom[idx];
+            if (!CardCachePolicy.ShouldRetain(top, bottom, keepTop, keepBottom))
+            {
+                CardOf(fe)?.DropRenderCache();
+                _cardCacheHolders.RemoveAt(k);
+            }
         }
     }
 
-    /// <summary>撤掉所有由滚动期缓存挂上的 BitmapCache(幂等)。</summary>
-    private void ClearScrollCache()
+    /// <summary>页签/页面隐藏或卸载时撤掉本墙所有卡片渲染缓存(回来时按带重挂)。</summary>
+    private void DropAllCardCaches()
     {
-        _scrollCacheTimer?.Stop();
-        foreach (var el in _scrollCached)
+        for (var k = 0; k < _cardCacheHolders.Count; k++)
         {
-            try { el.ClearValue(CacheModeProperty); } catch { /* 元素已在别处被清理 */ }
+            try { CardOf(_cardCacheHolders[k])?.DropRenderCache(); } catch { }
         }
-        _scrollCached.Clear();
+        _cardCacheHolders.Clear();
     }
 
     /// <summary>最近一次滚动事件的时刻(<see cref="Environment.TickCount64"/>)。见 <see cref="RequestTrimWhenIdle"/>。</summary>
@@ -942,8 +927,13 @@ public class CardWallPanel : Panel
     {
         if (_covering) return;
         _covering = true;
+        var diagT0 = ScrollDiag.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         try { UpdateCoverWindowCore(); }
-        finally { _covering = false; }
+        finally
+        {
+            _covering = false;
+            if (diagT0 != 0) ScrollDiag.Note("coverscan", (System.Diagnostics.Stopwatch.GetTimestamp() - diagT0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency, InternalChildren.Count);
+        }
     }
 
     private bool _covering;
@@ -1044,6 +1034,9 @@ public class CardWallPanel : Panel
             var bottom = i < _arrangeBottom.Count ? panelTop + _arrangeBottom[i] : top + fe.ActualHeight;
             if (double.IsNaN(top) || double.IsNaN(bottom)) continue;
 
+            // 渲染缓存: 补图带内的卡片(封面已就绪且淡入结束)挂整卡 BitmapCache, 滚动时只平移贴图。
+            EnsureCardCache(fe);
+
             var inViewport = CoverWindow.InViewport(top, bottom, viewport);
             if (inViewport)
             {
@@ -1098,15 +1091,17 @@ public class CardWallPanel : Panel
         if (!scrolling || tick - _lastMaintainTick >= MaintainIntervalDuringScrollMs)
         {
             _lastMaintainTick = tick;
-            var released = ReleaseStalestCovers(CoverWindow.ResidentCap(visibleCount), tick);
+            // 滚动中把常驻上限放宽到 2 倍(约 7 屏)再淘汰: 避免一边滚一边放封面/回来重解码的抖动;
+            // 停手后按常规 3.5 屏回收。每次淘汰后用 TrimCardCaches 同步松开远处卡片的渲染缓存。
+            var cap = CoverWindow.ResidentCapFor(visibleCount, scrolling);
+            var released = ReleaseStalestCovers(cap, tick);
             if (released > 0) RequestTrimWhenIdle();
+            TrimCardCaches(sv.VerticalOffset, viewport, panelTop);
         }
 
         // 视口内还有空封面 ⇒ 再排一轮（恢复是异步的，本轮结束时它们还没贴上）。
         // 若这之后没有任何事件（用户不再滚动），就不会有下一轮扫描 —— 那几张会停在
         // 占位色上直到下一次心跳（1.5s）。这里主动收尾，让"滚到哪都有图"立刻成立。
-        // 滚动中的这一轮扫描刚刷新了 _lastVisible: 把新进入视口的卡片纳入位图缓存。
-        if (ScrollCachePolicy.ShouldHold(tick, _lastScrollCacheTick)) ApplyScrollCache();
         if (missingInViewport > 0) QueueCoverWindowShort();
     }
 
@@ -1378,6 +1373,7 @@ public class CardWallPanel : Panel
 
     protected override Size MeasureOverride(Size availableSize)
     {
+        var diagT0 = ScrollDiag.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         double constraintW = availableSize.Width;
 
         // 首次测量时墙还没有 ActualWidth(SizeChanged 要等整轮布局走完才发), 下面 EnsureLocalOverride
@@ -1419,6 +1415,7 @@ public class CardWallPanel : Panel
             firstInLine = false;
         }
 
+        if (diagT0 != 0) ScrollDiag.Note("measure", (System.Diagnostics.Stopwatch.GetTimestamp() - diagT0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency, InternalChildren.Count);
         // 渐进泵可能还没排上(比如刚挂进树就跨档): 顺手排一次
         QueuePump();
 
@@ -1429,6 +1426,7 @@ public class CardWallPanel : Panel
 
     protected override Size ArrangeOverride(Size finalSize)
     {
+        var diagT0 = ScrollDiag.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         // 与 WrapPanel.ArrangeOverride 同构。孩子的期望尺寸在渐进切换期间是混合的
         // (有的新宽有的旧宽) —— 这只是合法的中间态, 每批切完就整体收敛, 可见区优先。
         double x = 0, lineH = 0, y = 0;
@@ -1466,6 +1464,7 @@ public class CardWallPanel : Panel
             firstInLine = false;
         }
 
+        if (diagT0 != 0) ScrollDiag.Note("arrange", (System.Diagnostics.Stopwatch.GetTimestamp() - diagT0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency, InternalChildren.Count);
         // 分帧填充会一批批地把新卡片塞进来(不会发 ScrollChanged), 首屏也可能一次排完
         // 却从没滚过 —— 每次排列之后都排一次封面窗口扫描(内部有 150ms 合并)。
         QueueCoverWindow();

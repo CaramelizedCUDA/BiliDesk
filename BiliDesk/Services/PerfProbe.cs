@@ -308,7 +308,9 @@ public static class PerfProbe
         if (!_running) return;
         _mainScrollUntil = Stopwatch.GetTimestamp() + MsToTicks(320);
         TouchFrameCapture();
-        if (_scope == "main") ResolveScene(_mainScrollUntil);
+        // 必须传「当前时刻」而不是窗口截止时刻: 传截止时刻会让 now < _mainScrollUntil 恒为 false,
+        // 导致滚动事件结束时的 ui/scroll.main 等埋点被归到 main.idle, 场景相位也会立刻抖回 idle。
+        if (_scope == "main") ResolveScene(Stopwatch.GetTimestamp());
     }
 
     private static long MsToTicks(double ms) => (long)(ms * Freq / 1000.0);

@@ -44,6 +44,7 @@ public partial class MainWindow : FluentWindow
     public MainWindow()
     {
         InitializeComponent();
+        RenderClock.Register(RenderClockHost, RenderClockDot); // 滚动期高刷新渲染时钟(见 Helpers/RenderClock)
         DataContext = _vm;
 
         // 窗口几何记忆(issue #98): 必须在 Show 之前套用 ——

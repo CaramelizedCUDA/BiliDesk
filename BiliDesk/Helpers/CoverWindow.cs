@@ -71,6 +71,14 @@ public static class CoverWindow
     public static int ResidentCap(int visibleCount)
         => visibleCount <= 0 ? 0 : (int)Math.Ceiling(visibleCount * ResidentScreens);
 
+    /// <summary>
+    /// 滚动进行中的常驻上限: 放宽到 2 倍(约 7 屏)。
+    /// 第三轮实测: 滚动中按常规 3.5 屏释放封面, 会一边滚一边放/回来重解码, 首页稳态滚动内部更新
+    /// 从 ~140Hz 掉到 ~110Hz; 滚动中放宽、停手后回到常规上限回收, 兼得平滑与有界内存。
+    /// </summary>
+    public static int ResidentCapFor(int visibleCount, bool scrolling)
+        => scrolling ? ResidentCap(visibleCount) * 2 : ResidentCap(visibleCount);
+
     /// <summary>补图区间: 与视口有交集、或落在上方 <see cref="PrefetchScreens"/> /
     /// 下方 <see cref="PrefetchScreensBelow"/> 屏之内(上下不对称, 下滑是主方向)。</summary>
     public readonly record struct Bands(double Top, double Bottom);

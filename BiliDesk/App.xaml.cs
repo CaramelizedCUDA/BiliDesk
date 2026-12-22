@@ -150,6 +150,7 @@ public const string AppVersion = "2.0.5";
 
         // 全局滚轮: "按设置的距离 + 弹簧物理滑过去" —— 引擎原生是逐格瞬移, 观感一顿一顿的。
         WheelScroll.Install();
+        ScrollDiag.Install(); // 诊断: 仅 BILIDESK_SCROLL_DIAG=1 时记录滚动时序
 
         // UI 线程冻结看门狗: 冻结中的 UI 线程跑不了任何异常处理器, .NET 的兜底也在那个线程上,
         // 进程消失后 errors.txt 里一个字都没有。看门狗从后台线程去问 UI 线程"在吗", 累计等不到回复就认定冻结,

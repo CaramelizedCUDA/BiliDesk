@@ -142,14 +142,19 @@
                              不参与 DynamicResource 的失效传播 —— 亚克力开关改色后它不会重取,
                              按钮会一直停在首次应用模板时的颜色。
                              这个样式只服务工具列(10 处, 无人覆盖 Background), 所以直连最稳。 -->
-                        <Border x:Name="ShadowBd" Background="{DynamicResource FloatingFillBrush}" CornerRadius="12">
-                            <Border.Effect>
-                                <DropShadowEffect BlurRadius="14" ShadowDepth="3" Direction="270"
-                                                  Opacity="0.32" Color="#000000" />
-                            </Border.Effect>
-                        </Border>
-                        <!-- 内容层: 透明底, 悬停/按下底色打在它身上(ShadowBd 被盖住, 只出影子) -->
-                        <Border x:Name="Bd" Background="Transparent" CornerRadius="12"
+                        <!-- 投影层: 第三轮改为无 DropShadowEffect 的三层柔和投影。
+                             实测: 44x44 浮动按钮上的 DropShadowEffect 浮在滚动列表上方时，WPF 每帧重算
+                             效果链/离屏表面，4 个按钮就让首页滚动从 ~105Hz 掉到 ~55Hz(BitmapCache 也无效);
+                             这里用 3 层低透明度圆角底叠加出近似柔光阴影，纯 GPU 四边形混合，零效果管线。
+                             三个 Shadow 层 IsHitTestVisible=False 且被内容层 Bd 完全盖住，不改变命中与文字。 -->
+                        <Border x:Name="ShadowFar" Margin="-5,0,-5,-8" CornerRadius="16"
+                                Background="#0F000000" IsHitTestVisible="False" />
+                        <Border x:Name="ShadowMid" Margin="-2,1,-2,-4" CornerRadius="14"
+                                Background="#1A000000" IsHitTestVisible="False" />
+                        <Border x:Name="ShadowNear" Margin="-1,1,-1,-2" CornerRadius="13"
+                                Background="#26000000" IsHitTestVisible="False" />
+                        <!-- 内容层: 不透明底色, 悬停/按下底色打在它身上 -->
+                        <Border x:Name="Bd" Background="{DynamicResource FloatingFillBrush}" CornerRadius="12"
                                 BorderBrush="{DynamicResource FlyoutBorderBrush}" BorderThickness="1">
                             <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
                                               VerticalAlignment="{TemplateBinding VerticalContentAlignment}"

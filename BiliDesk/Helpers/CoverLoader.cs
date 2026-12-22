@@ -10,6 +10,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using BiliDesk.Models;
 using BiliDesk.Services;
 
@@ -138,9 +139,11 @@ public static class CoverLoader
     ///
     /// 24MB 的取值配合"解码宽度跟着 DPI 走"(见 Cover.LoadAsync)与卡片墙封面懒加载
     /// (见 Cover.OnSourceChanged): 真正常驻的可见封面由每面墙的 ResidentCap 管住,
-    /// 这个字典更多是"滚回来时少解码一次"的加速层, 24MB 足以覆盖一两屏。
+    /// 这个字典更多是"滚回来时少解码一次"的加速层; 第三轮把预算从 24MB 提到 48MB, 覆盖滚动期 7 屏常驻。
     /// </summary>
-    private const long MaxCacheBytes = 24L * 1024 * 1024;
+    // 第三轮: 24MB 容不下 3.5 屏常驻(150% DPI 下每张 0.5–0.8MB, 50+ 张就溢出, 钉住的封面也被淘汰,
+    // 回滚时被迫重解码)。放宽到 48MB, 与滚动期 7 屏常驻上限匹配; 仍是硬上限, 不是无限缓存。
+    private const long MaxCacheBytes = 48L * 1024 * 1024;
 
     /// <summary>条数上限作为第二道保险(极端情况下大量小图也不至于让字典无限增长)</summary>
     private const int MaxCacheCount = 400;
@@ -937,24 +940,6 @@ public static class Cover
             // 淡入动画可能还挂着: 清掉, 免得恢复时被旧的动画值接管
             border.BeginAnimation(UIElement.OpacityProperty, null);
             border.Opacity = 1.0;
-            NotifyScrollCacheCoverChanged(border);
-        }
-    }
-
-    /// <summary>
-    /// 卡片墙滚动期位图缓存的防线: 封面异步贴上或放回占位色后, 让所在容器的缓存重建
-    /// (见 CardWallPanel.InvalidateScrollCacheFor)。不在卡片墙/不在滚动缓存中时是空操作。
-    /// </summary>
-    private static void NotifyScrollCacheCoverChanged(Border border)
-    {
-        try
-        {
-            var wall = VisualTreeUtil.FindAncestor<CardWallPanel>(border);
-            if (wall != null) wall.InvalidateScrollCacheFor(border);
-        }
-        catch
-        {
-            // 元素正在换父/卸载: 没有缓存需要重建
         }
     }
 
@@ -1208,8 +1193,9 @@ public static class Cover
         // 一起闪一遍。命中缓存说明这格之前见过、不是真正的首次加载, 不该再淡入。
         if (CoverLoader.TryGetCached(url, w, out var cached) && cached != null)
         {
+            // Background: 贴图/建 ImageBrush 让位于输入与渲染, 不在滚动帧里抢占 UI 线程。
             await Application.Current.Dispatcher.InvokeAsync(
-                () => ApplyDecoded(border, url, cached, w, fade: false));
+                () => ApplyDecoded(border, url, cached, w, fade: false), DispatcherPriority.Background);
             return;
         }
 
@@ -1240,7 +1226,7 @@ public static class Cover
         border.SetValue(FailedAtProperty, 0L);
 
         await Application.Current.Dispatcher.InvokeAsync(
-            () => ApplyDecoded(border, url, img, w, fade: true));
+            () => ApplyDecoded(border, url, img, w, fade: true), DispatcherPriority.Background);
     }
 
     /// <summary>
@@ -1363,8 +1349,6 @@ public static class Cover
                     _ = LoadAsync(border, url);
             }
 
-            // 封面内容刚换过: 若所在卡片正被滚动期位图缓存覆盖, 让那一张卡的缓存重建。
-            NotifyScrollCacheCoverChanged(border);
         }
 
         Apply();

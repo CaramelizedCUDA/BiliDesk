@@ -31,6 +31,9 @@ public partial class VideoCard : UserControl, IVideoPreviewTarget
     private ScaleTransform _coverScale = null!;
     private bool _entered;
 
+    /// <summary>卡片根部是否挂着本类维护的 BitmapCache(见 EnsureRenderCache/DropRenderCache)。</summary>
+    private bool _rootCacheAttached;
+
     /// <summary>
     /// 本次左键手势是否**从这张卡片上按下**。
     ///
@@ -305,6 +308,37 @@ public partial class VideoCard : UserControl, IVideoPreviewTarget
         Unloaded += (_, _) => VideoPreviewService.Instance.Leave(this);
     }
 
+    /// <summary>
+    /// 给卡片内容层(Root)挂上按 DPI 精确栅格化的 BitmapCache。
+    ///
+    /// 为什么需要: 卡片墙是零虚拟化 ItemsControl, 滚动时每帧重画整棵卡片视觉树(14 个 TextBlock +
+    /// Path/角标/ImageBrush 圆角裁切等)。实测 165Hz 滚动时(见 round3 ROOT-CAUSES)未缓存的卡片
+    /// 模板让一帧花 ~2.5ms/卡, 整屏掉到 ~50-60Hz; 挂缓存后滚动只是平移已栅格化的贴图,
+    /// 首页稳态滚动内部更新从 ~60Hz 提到 ~140Hz。
+    /// 缓存挂在 Root 而不是 UserControl: 入场淡入(Opacity 动画)作用在缓存外的整体上, 不打断缓存。
+    /// 悬停/预览期间必须用 <see cref="DropRenderCache"/> 临时撤掉: 缩放动画/预览帧每帧改内容,
+    /// 挂着缓存会反过来每帧重建整卡位图。离屏很远的缓存由 CardWallPanel 定期回收(内存有界)。
+    /// </summary>
+    internal void EnsureRenderCache()
+    {
+        if (_rootCacheAttached || !IsLoaded) return;
+        if (IsMouseOver || Selectable) return;   // 悬停/编辑态需要实时矢量重绘, 不进缓存
+        var dpi = VisualTreeHelper.GetDpi(this);
+        var scale = Math.Clamp(Math.Max(dpi.DpiScaleX, dpi.DpiScaleY), 1.0, 3.0);
+        Root.CacheMode = new BitmapCache { RenderAtScale = scale, SnapsToDevicePixels = false };
+        _rootCacheAttached = true;
+    }
+
+    /// <summary>撤掉本类挂的卡片缓存(悬停动画/预览/离屏回收时)。不动别处设置的 CacheMode。</summary>
+    internal void DropRenderCache()
+    {
+        if (!_rootCacheAttached) return;
+        Root.CacheMode = null;
+        _rootCacheAttached = false;
+    }
+
+    internal bool HasRenderCache => _rootCacheAttached;
+
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         if (_entered) return;
@@ -343,6 +377,8 @@ public partial class VideoCard : UserControl, IVideoPreviewTarget
 
     private void OnMouseEnter(object sender, MouseEventArgs e)
     {
+        // 悬停有放大/角标淡出动画, 预览还会逐帧换画面: 先撤卡片缓存, 让这一张实时重绘(其它卡片不受影响)。
+        DropRenderCache();
         AnimateCoverScale(1.04);
         ShowLaterBar(true);
         StartPreviewHover();
@@ -372,6 +408,21 @@ public partial class VideoCard : UserControl, IVideoPreviewTarget
         ShowLaterBar(false);
         // 移开就收掉预览(待生效的防抖与正在播的都算)
         VideoPreviewService.Instance.Leave(this);
+        // 动画收尾后恢复卡片缓存(若这段期间鼠标没回来, 且卡片仍在可视树/未进入编辑态)。
+        _ = RestoreCacheAfterLeaveAsync();
+    }
+
+    private async System.Threading.Tasks.Task RestoreCacheAfterLeaveAsync()
+    {
+        try
+        {
+            await System.Threading.Tasks.Task.Delay(280);
+            if (IsLoaded && !IsMouseOver) EnsureRenderCache();
+        }
+        catch
+        {
+            // 窗口/控件正在销毁: 无需恢复缓存
+        }
     }
 
     // ------------------------------------------------------------ 悬停自动预览
