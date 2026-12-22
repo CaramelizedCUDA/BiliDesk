@@ -176,30 +176,3 @@ public static class PerfCsv
     }
 }
 
-/// <summary>
-/// 调度滞后/下一拍时刻的纯函数(共享给 Dispatcher 两路探针, 便于单测防漂移/防追帧风暴)。
-/// 时间戳单位是 Stopwatch ticks, frequency 为 Stopwatch.Frequency。
-/// </summary>
-public static class PerfProbeMath
-{
-    /// <summary>现在相对"期望时刻"晚了多少毫秒；没晚(或时钟回拨)返回 0。</summary>
-    public static double LagMs(long nowTs, long expectedTs, long frequency)
-    {
-        if (frequency <= 0) return 0;
-        var lateTicks = nowTs - expectedTs;
-        if (lateTicks <= 0) return 0;
-        return lateTicks * 1000.0 / frequency;
-    }
-
-    /// <summary>
-    /// 下一拍的期望时刻：按时到达/略早 => expected + interval(保持固定节拍)；
-    /// 已迟到超过一个间隔 => 以 now 重新锚定 + interval，不在卡顿后连续补拍(避免把一次 200ms 卡顿
-    /// 放大成一串背靠背采样, 也避免追赶期间自己制造负载)。
-    /// </summary>
-    public static long NextExpected(long nowTs, long expectedTs, long intervalTicks)
-    {
-        if (intervalTicks <= 0) intervalTicks = 1;
-        var next = expectedTs + intervalTicks;
-        return next > nowTs ? next : nowTs + intervalTicks;
-    }
-}

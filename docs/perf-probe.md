@@ -45,8 +45,8 @@ $env:BILIDESK_PERF_PROBE = "1"
 
 | 序列 | 含义 | 备注 |
 | --- | --- | --- |
-| `dispatcher.input` / `dispatcher.render` | Input / Render 优先级自排队回调的目标间隔(8ms)→实际执行 的调度滞后(ms) | 两路独立循环，每次卡顿只记一次（重新锚定不回补追帧）；直接暴露 UI 线程被同步占用 |
-| `frames.all` / `frames.main` / `frames.player` | `CompositionTarget.Rendering` 相邻回调间隔(ms) | 仅探针开启时订阅一次；`frames.main`/`frames.player` 按当前激活窗口路由 |
+| `dispatcher.input` / `dispatcher.render` | 单个后台 pacer 线程交替向 UI 线程投递 Input / Render 优先级回调，从投递时刻到 UI 线程真正执行的等待(ms) | 自适应节拍：空闲时约 2Hz 慢速心跳（两优先级各约 1Hz，额外 CPU 远低于 0.03 核）；任意 UI 活动/埋点/滚动/过渡/预览后的 1.5s 宽限窗口内切到约 8ms/轮（每优先级约 32Hz，被 UI 事件立即唤醒）。同一时刻只有 1 个未完成样本、不追拍不封顶；pacer 唤醒抖动不计入；只用内核事件阻塞等待 |
+| `frames.all` / `frames.main` / `frames.player` | `CompositionTarget.Rendering` 相邻回调间隔(ms) | 探针开启时**按需订阅**：window Loaded/Activated、任意埋点事件、滚动、场景/控制栏过渡、预览贴图后 1.5s 内采样，宽限到期由 250ms 轻量计时器退订（常驻订阅会被 WPF 驱动成持续出帧，自身拖慢分层窗口且制造假数据）；`frames.main`/`frames.player` 按当前激活窗口路由 |
 | `frames.<场景>` | 同上，按场景细分：`main.idle`、`main.scroll`、`player.open`、`player.loading`、`player.playing`、`player.paused`、`player.danmaku`、`player.controls.show`、`player.controls.hide`、`player.close` | ≥500ms 的间隔视为渲染流断开（隐藏/最小化/挂起），不计入分位，记 `gap` 事件并累加 `gaps` |
 | `ui/<事件>` | UI 事件处理函数进入→返回耗时(ms) | 现有埋点：`loaded.main`、`closing.main`、`click.nav`、`scroll.main`、`loaded.player`、`closing.player`、`click.playpause`、`slider.progress`、`slider.volume`、`slider.listenProgress`、`slider.listenVolume`、`controls.show`、`controls.hide` |
 | `input_frame/<事件>` | UI 事件进入→下一次 `CompositionTarget.Rendering` 回调(ms) | 含处理耗时 + 等下一帧；每个事件名每帧只取最后一次(高频滚动不会灌水) |
@@ -63,5 +63,7 @@ $env:BILIDESK_PERF_PROBE = "1"
 
 - WPF 的 `CompositionTarget.Rendering` 是进程级静态事件，无法分别按窗口各订阅一次而不重复计数；探针只订阅一次，按当前激活/加载的窗口路由 `main`/`player`。拿不到每窗口独立呈现时间戳（更贴近呈现的验证需 PPresent/ETW 或录屏）。
 - `CompositionTarget.Rendering` 回调时刻是 WPF 提交渲染前、不是像素上屏的准确 DWM 呈现时刻；它反映 WPF 的渲染节拍，用于前后对比与定位 UI 线程卡顿。
+- WPF 的 `CompositionTarget.Rendering` 只在真有帧提交/动画时回调：完全静止的 idle 场景 `frames.*` 样本数会很少（这是 WPF 按需渲染的正常现象，不代表掉帧）；帧间隔分布主要看滚动、控制栏过渡、弹幕运动等有连续帧的阶段。
+- `main.scroll` 只在 `CardWallPanel.OnCoverScrollChanged` 的 `VerticalChange != 0`（纵向滚动偏移真的变化）时标记 320ms；初始布局/懒加载内容导致 `ExtentHeightChange` 不再误记成滚动。
 - `summary.csv` 为累计值；按时间窗看局部请用 `events.csv`（慢事件/阶段/断档）或由 UIA 脚本按场景重启进程/分目录采集，或直接读 `@<场景>` 行。
-- 探针自身开销：两个 8ms 自适应排队循环 + 每帧 1 次 Rendering 回调（只做时间戳与内存计数），开启时对被测帧有极小扰动；关闭时零开销。
+- 探针自身开销：空闲时仅约 2 次/秒的内核等待+Dispatcher 样本与 4 次/秒写手唤醒（无计时器、无 Rendering 订阅）；仅在 UI 活动后的 1.5s 宽限窗口内以约 8ms 节拍交替采样并订阅 Rendering，测量瞬间对被测帧有少量扰动；关闭时零订阅零线程。

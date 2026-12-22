@@ -28,7 +28,7 @@ namespace BiliDesk.Services;
 ///   · 每次进程一个会话子目录 {yyyyMMdd-HHmmss}-{pid}\，内含 summary.csv 与 events.csv。
 ///
 /// 指标命名：
-///   · dispatcher.input / dispatcher.render —— Input/Render 优先级 8ms 自排队回调的调度滞后(ms)；
+///   · dispatcher.input / dispatcher.render —— 后台 pacer 约每 8ms 交替投递 Input/Render 优先级回调，从投递到 UI 执行的等待(ms)；
 ///   · frames.all / frames.main / frames.player / frames.<scene> —— 相邻 CompositionTarget.Rendering
 ///     回调间隔(ms)；>500ms 的断档(休眠/遮挡/隐藏)不计入分位，记为 gap 事件；
 ///   · ui/<事件> —— 埋点作用域进入→处理函数返回(ms)；input_frame/<事件> —— 事件进入→下一次
@@ -54,6 +54,8 @@ public static class PerfProbe
     public const double MaxPlausibleFrameMs = 500.0;
 
     private const int EventQueueCapacity = 4000;
+    /// <summary>最后一次 UI 活动后继续采样帧节奏的宽限(毫秒); 到期自动退订 Rendering，空闲零渲染开销。</summary>
+    private const double FrameCaptureGraceMs = 1500.0;
     private const double FrameSlowMs = 33.3;
     private const double DispatchSlowMs = 16.7;
     private const double UiSlowMs = 16.7;
@@ -116,6 +118,9 @@ public static class PerfProbe
 
     private static Thread? _writerThread;
     private static AutoResetEvent? _writerWake;
+    private static ManualResetEvent? _probeStop;
+    private static AutoResetEvent? _pacerWake;
+    private static readonly List<Thread> DispatchThreads = new();
     private static string _sessionDir = "";
     private static string _summaryPath = "";
     private static string _eventsPath = "";
@@ -136,6 +141,9 @@ public static class PerfProbe
 
     private static long _lastFrameTs;
     private static long _frameGapsSkipped;
+    private static bool _framesSubscribed;
+    private static long _framesUntil;
+    private static DispatcherTimer? _framesTimer;
     private static string _frameCacheScene = "";
     private static PerfSeries? _frameAll;
     private static PerfSeries? _frameScope;
@@ -172,10 +180,10 @@ public static class PerfProbe
                 Name = "BiliDesk.PerfProbeWriter",
             };
             _writerThread.Start();
+            _probeStop = new ManualResetEvent(false);
+            _pacerWake = new AutoResetEvent(false);
             EnqueueEvent("phase", "startup", null, "");
-            CompositionTarget.Rendering += OnRendering;
-            StartDispatcherLoop(dispatcher, DispatcherPriority.Input, "dispatcher.input", DispatchSlowMs);
-            StartDispatcherLoop(dispatcher, DispatcherPriority.Render, "dispatcher.render", DispatchSlowMs);
+            StartDispatcherPacer(dispatcher);
         }
         catch
         {
@@ -188,7 +196,15 @@ public static class PerfProbe
     {
         if (!_running) return;
         _running = false;
-        try { CompositionTarget.Rendering -= OnRendering; } catch { }
+        try { _probeStop?.Set(); } catch { }   // 唤醒睡眠/等待回执的 Dispatcher 探针线程
+        try { _pacerWake?.Set(); } catch { }
+        try { StopFrameCapture(); } catch { }
+        foreach (var t in DispatchThreads) { try { t.Join(600); } catch { } }
+        DispatchThreads.Clear();
+        try { _probeStop?.Dispose(); } catch { }
+        _probeStop = null;
+        try { _pacerWake?.Dispose(); } catch { }
+        _pacerWake = null;
         try { _writerWake?.Set(); } catch { }
         try { _writerThread?.Join(2000); } catch { }
         try { _writerWake?.Dispose(); } catch { }
@@ -220,6 +236,7 @@ public static class PerfProbe
             _playerDanmaku = false;
         }
         _scope = role;
+        TouchFrameCapture();
         ResolveScene(Stopwatch.GetTimestamp());
     }
 
@@ -227,6 +244,7 @@ public static class PerfProbe
     {
         if (!_running) return;
         _scope = role;
+        TouchFrameCapture();
         ResolveScene(Stopwatch.GetTimestamp());
     }
 
@@ -243,6 +261,7 @@ public static class PerfProbe
             _controlTransitionUntil = 0;
             if (_scope == "player") _scope = _mainAlive ? "main" : "other";
             _currentScene = "other";
+            TouchFrameCapture();
             ResolveScene(ts);
             EnqueueEvent("phase", "player.closed", null, "scope=" + _scope);
         }
@@ -260,6 +279,7 @@ public static class PerfProbe
     {
         if (!_running || string.IsNullOrEmpty(token)) return;
         _playerBaseScene = token.StartsWith("player.", StringComparison.Ordinal) ? token : "player." + token;
+        TouchFrameCapture();
         ResolveScene(Stopwatch.GetTimestamp());
     }
 
@@ -268,6 +288,7 @@ public static class PerfProbe
     {
         if (!_running) return;
         _playerDanmaku = active;
+        TouchFrameCapture();
         ResolveScene(Stopwatch.GetTimestamp());
     }
 
@@ -277,6 +298,7 @@ public static class PerfProbe
         if (!_running) return;
         _controlTransitionScene = shown ? "player.controls.show" : "player.controls.hide";
         _controlTransitionUntil = Stopwatch.GetTimestamp() + MsToTicks(320);
+        TouchFrameCapture();
         ResolveScene(Stopwatch.GetTimestamp());
     }
 
@@ -285,6 +307,7 @@ public static class PerfProbe
     {
         if (!_running) return;
         _mainScrollUntil = Stopwatch.GetTimestamp() + MsToTicks(320);
+        TouchFrameCapture();
         if (_scope == "main") ResolveScene(_mainScrollUntil);
     }
 
@@ -316,43 +339,150 @@ public static class PerfProbe
 
     // ============================================================ Dispatcher 调度滞后
 
-    private static void StartDispatcherLoop(Dispatcher dispatcher, DispatcherPriority priority, string seriesName, double slowThresholdMs)
+    /// <summary>空闲阶段 Dispatcher 采样间隔(ms)：约 2Hz 的慢速心跳(两优先级各约 1Hz)，额外 CPU 远低于 1%。</summary>
+    private const int IdlePacerIntervalMs = 500;
+
+    /// <summary>
+    /// 低频、低开销的 Dispatcher 响应延迟采样：单个后台 pacer 线程(内核事件阻塞、不忙等)交替向
+    /// Input / Render 优先级投递一次性回调，记录“投递时刻→UI 线程真正执行时刻”的等待。
+    ///
+    /// 节拍：
+    ///   · 空闲(不在 1.5s 活动宽限窗口内) => 约每 500ms 才投一个样本(两优先级交替，各约 1Hz)，
+    ///     2 次/秒的内核等待 + BeginInvoke，空闲额外 CPU 远低于 0.03 核；
+    ///   · 有交互/滚动/过渡/预览等活动(TouchFrameCapture 激活宽限窗口，pacer 被事件立即唤醒)
+    ///     => 每 ~8ms 交替投 Input/Render 样本(Windows 默认 15.6ms 时钟粒度下实测约 16ms 一轮)，
+    ///     同一时刻只保留 1 个未完成样本、不追拍不封顶；处理函数阻塞 UI 时，正在排队的样本会量到完整阻塞。
+    ///
+    /// 历史教训：不能用 UI 线程自排队 BeginInvoke(空队列立即执行 => 满核空转/50 万样本全 0)；
+    /// 也不能用 ManualResetEventSlim.Wait(timeout) 控节拍(短超时会自旋) —— 这里只用内核事件阻塞等待。
+    /// </summary>
+    private static void StartDispatcherPacer(Dispatcher dispatcher)
     {
-        var expected = Stopwatch.GetTimestamp();
-        var intervalTicks = (long)Math.Round(DispatcherIntervalMs * Freq / 1000.0);
-        var first = true;
-        void Tick()
+        var stop = _probeStop;
+        var wake = _pacerWake;
+        if (stop == null || wake == null) return;
+        var thread = new Thread(() =>
         {
-            if (!_running) return;
-            try
+            using var done = new ManualResetEvent(false);
+            var waitStopWake = new WaitHandle[] { stop, wake };
+            var waitDoneStop = new WaitHandle[] { done, stop };
+            var toggle = false;
+            var first = true;
+            while (_running)
             {
                 var now = Stopwatch.GetTimestamp();
-                if (first)
+                var active = now < _framesUntil;
+                if (!first)
                 {
-                    first = false;
-                    expected = now + intervalTicks;
+                    var timeout = active ? (int)DispatcherIntervalMs : IdlePacerIntervalMs;
+                    int w;
+                    try { w = WaitHandle.WaitAny(waitStopWake, timeout); } catch { break; }
+                    if (w == 0) break;                       // stop
+                    now = Stopwatch.GetTimestamp();
+                    if (w == 1 && now >= _framesUntil) continue; // 已过宽限期后的残留唤醒
+                    active = now < _framesUntil;
                 }
-                else
+                first = false;
+                if (!_running) break;
+                toggle = !toggle;
+                var priority = toggle ? DispatcherPriority.Input : DispatcherPriority.Render;
+                var seriesName = toggle ? "dispatcher.input" : "dispatcher.render";
+                done.Reset();
+                var postedTs = Stopwatch.GetTimestamp();
+                try
                 {
-                    var lag = PerfProbeMath.LagMs(now, expected, Freq);
-                    expected = PerfProbeMath.NextExpected(now, expected, intervalTicks);
-                    Record(seriesName, lag);
-                    if (lag > slowThresholdMs)
-                        EnqueueEvent("slow", seriesName, lag, "priority=" + priority);
+                    dispatcher.BeginInvoke(priority, new Action(() =>
+                    {
+                        var waitMs = (Stopwatch.GetTimestamp() - postedTs) * MsPerTick;
+                        if (_running)
+                        {
+                            Record(seriesName, waitMs);
+                            if (waitMs > DispatchSlowMs)
+                                EnqueueEvent("slow", seriesName, waitMs, "priority=" + priority);
+                        }
+                        try { done.Set(); } catch { /* 关停时可能已释放 */ }
+                    }));
                 }
-                dispatcher.BeginInvoke(priority, new Action(Tick));
+                catch { break; }
+                int signaled;
+                try { signaled = WaitHandle.WaitAny(waitDoneStop); } catch { break; }
+                if (signaled != 0) break;   // 收到关停信号(UI 线程可能已停止抽消息)
             }
-            catch { /* 诊断循环异常不抛出 */ }
-        }
-        try { dispatcher.BeginInvoke(priority, new Action(Tick)); } catch { }
+        })
+        {
+            IsBackground = true,
+            Name = "BiliDesk.PerfProbe.Dispatcher",
+        };
+        DispatchThreads.Add(thread);
+        thread.Start();
     }
 
     // ============================================================ 帧节奏（CompositionTarget.Rendering）
+
+    /// <summary>
+    /// 按需订阅 CompositionTarget.Rendering：只在有 UI 事件/场景变化/滚动/预览/控制栏过渡后的
+    /// <see cref="FrameCaptureGraceMs"/>(1.5s) 内采样帧间隔，宽限期结束由 250ms 轻量计时器退订。
+    ///
+    /// 为什么不做成常驻订阅：WPF 的空闲/分层(AllowsTransparency)窗口一旦常驻 Rendering 订阅就会被
+    /// 驱动成持续出帧（CPU 光栅化整窗），探针自身会把播放器/主界面拖慢并制造假数据；按需订阅后
+    /// 空闲阶段零渲染开销、零帧样本(此时 WPF 本就不为交互产出新帧)，滚动/过渡/拖滑杆/预览等
+    /// 真实有帧的阶段都能连续采到。只在 UI 线程调用。
+    /// </summary>
+    public static void TouchFrameCapture()
+    {
+        if (!_running || Environment.CurrentManagedThreadId != _uiThreadId) return;
+        try
+        {
+            var now = Stopwatch.GetTimestamp();
+            var wasActive = now < _framesUntil;
+            _framesUntil = now + MsToTicks(FrameCaptureGraceMs);
+            if (!wasActive) { try { _pacerWake?.Set(); } catch { } }   // 立即把空闲 4Hz 的 pacer 唤到 8ms 节拍
+            if (!_framesSubscribed)
+            {
+                _framesSubscribed = true;
+                _lastFrameTs = 0;
+                CompositionTarget.Rendering += OnRendering;
+            }
+            if (_framesTimer == null && _dispatcher != null)
+            {
+                _framesTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
+                {
+                    Interval = TimeSpan.FromMilliseconds(250),
+                };
+                _framesTimer.Tick += (_, _) =>
+                {
+                    if (!_running || Stopwatch.GetTimestamp() >= _framesUntil) StopFrameCapture();
+                };
+            }
+            if (_framesTimer != null && !_framesTimer.IsEnabled) _framesTimer.Start();
+        }
+        catch
+        {
+            // 诊断失败不影响业务
+        }
+    }
+
+    private static void StopFrameCapture()
+    {
+        try { _framesTimer?.Stop(); } catch { }
+        if (_framesSubscribed)
+        {
+            _framesSubscribed = false;
+            try { CompositionTarget.Rendering -= OnRendering; } catch { }
+        }
+        _lastFrameTs = 0;
+    }
 
     private static void OnRendering(object? sender, EventArgs e)
     {
         if (!_running) return;
         var now = Stopwatch.GetTimestamp();
+        FlushPendingInputToFrame(now);
+        if (now >= _framesUntil)
+        {
+            StopFrameCapture();
+            return;
+        }
         if (_lastFrameTs != 0)
         {
             var dt = (now - _lastFrameTs) * MsPerTick;
@@ -367,7 +497,6 @@ public static class PerfProbe
             }
         }
         _lastFrameTs = now;
-        FlushPendingInputToFrame(now);
     }
 
     private static void RecordFrame(double dt)
@@ -379,7 +508,10 @@ public static class PerfProbe
             _frameCacheScene = scene;
             _frameAll = GetOrAddSeries("frames.all", "", true)!;
             _frameScope = GetOrAddSeries("frames." + scope, "", true);
-            _frameByScene = GetOrAddSeries("frames." + scene, "", true);
+            // 没有具体窗口归属时 scene == scope == "other"，不再重复记一份同名的场景序列。
+            _frameByScene = string.Equals(scene, scope, StringComparison.Ordinal)
+                ? null
+                : GetOrAddSeries("frames." + scene, "", true);
         }
         _frameAll!.Record(dt);
         _frameScope?.Record(dt);
@@ -398,6 +530,7 @@ public static class PerfProbe
     public static UiEventScope BeginUiEvent(string name)
     {
         if (!_running || string.IsNullOrEmpty(name)) return default;
+        TouchFrameCapture();
         return new UiEventScope(name, Stopwatch.GetTimestamp());
     }
 
@@ -426,7 +559,10 @@ public static class PerfProbe
         Record("ui/" + name, ms);
         if (ms > UiSlowMs) EnqueueEvent("slow", "ui/" + name, ms, "handler");
         if (Environment.CurrentManagedThreadId == _uiThreadId)
+        {
+            TouchFrameCapture();
             PendingFrame[name] = new PendingInput { EntryTs = startTs, HandlerMs = ms };
+        }
     }
 
     private static void FlushPendingInputToFrame(long nowTs)
@@ -485,6 +621,10 @@ public static class PerfProbe
     public static void RecordValue(string series, double ms, double slowThresholdMs = double.PositiveInfinity, string detail = "")
     {
         if (!_running || string.IsNullOrEmpty(series)) return;
+        // 悬停预览在 UI 线程上的贴图节奏(preview/pump*)说明此刻主界面正在连续出帧: 保持帧采样激活。
+        if (Environment.CurrentManagedThreadId == _uiThreadId &&
+            series.StartsWith("preview/", StringComparison.Ordinal))
+            TouchFrameCapture();
         Record(series, ms);
         if (ms > slowThresholdMs) EnqueueEvent("slow", series, ms, detail);
     }

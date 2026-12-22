@@ -130,25 +130,6 @@ public class PerfProbeStatsTests
     }
 
     [Fact]
-    public void Math_LagMs_ClampsEarlyArrivalAndBadFrequency()
-    {
-        Assert.Equal(0, PerfProbeMath.LagMs(1000, 1200, 1000));
-        Assert.Equal(0, PerfProbeMath.LagMs(1000, 1000, 0));
-        Assert.Equal(12.5, PerfProbeMath.LagMs(1_012_500, 1_000_000, 1_000_000), 6);
-    }
-
-    [Fact]
-    public void Math_NextExpected_KeepsCadenceWhenOnTime_AndReanchorsAfterStall()
-    {
-        // 按时到达：保持固定节拍，不累加误差到采样值里。
-        Assert.Equal(108, PerfProbeMath.NextExpected(103, 100, 8));
-        // 晚了一点点(仍在下一拍之前)：下一拍仍锚在旧节拍上。
-        Assert.Equal(108, PerfProbeMath.NextExpected(104, 100, 8));
-        // 卡了 200ms：不在卡顿后连发补拍，直接从 now 重新锚定。
-        Assert.Equal(308, PerfProbeMath.NextExpected(300, 108, 8));
-    }
-
-    [Fact]
     public void Probe_DisabledIsSafeNoOp()
     {
         // 单测进程通常没设 BILIDESK_PERF_PROBE；即使外部设置了，这里也只验证调用不抛、不产生副作用。

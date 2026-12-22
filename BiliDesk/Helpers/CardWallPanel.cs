@@ -699,7 +699,6 @@ public class CardWallPanel : Panel
         using var perfEvent = PerfProbe.BeginUiEvent("scroll.main");
         // 滚动帧率统计(默认关闭, 环境变量 BILIDESK_SCROLL_PROBE=1 开启): 只记录, 不改行为。
         ScrollFrameProbe.NotifyScroll();
-        PerfProbe.NoteMainScroll();
         // 记下用户正在滚的时刻: 封面释放引发的强制 GC 必须等滚动停下来再做
         // (见 RequestTrimWhenIdle —— 滚动中触发 gen2 GC 正是"卡一下"的来源)。
         _lastCoverScrollTick = Environment.TickCount64;
@@ -707,6 +706,8 @@ public class CardWallPanel : Panel
         // 滚动帧只平移已栅格化的位图, 停手后由计时器撤掉恢复实时渲染。
         if (e.VerticalChange != 0)
         {
+            // 只有纵向滚动偏移真的变化才算 main.scroll; 初始布局/内容增减(ExtentHeightChange)不算滚动。
+            PerfProbe.NoteMainScroll();
             _lastScrollCacheTick = _lastCoverScrollTick;
             ApplyScrollCache();
         }
