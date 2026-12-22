@@ -245,7 +245,11 @@ public partial class PlayerWindow
 
         try
         {
-            var engine = new MpvPlayerEngine(new MpvEngineConfig
+            // 可选 GPU 适配器覆盖(高刷新率专项): BILIDESK_MPV_ADAPTER 指定 d3d11 适配器名(如
+            // "NVIDIA GeForce RTX 5060 Laptop GPU"); 默认不设, 行为与原版一致(系统自动选适配器)。
+            // 若该 mpv 构建/驱动拒绝了覆盖选项(OptionFailures 命中), 自动去掉覆盖重建一次, 回退默认适配器。
+            var adapterOverride = GpuPreferencePolicy.ReadAdapterOverride();
+            MpvPlayerEngine CreateEngine(string? adapter) => new(new MpvEngineConfig
             {
                 WindowHandle = host,
                 HardwareDecoding = true,
@@ -253,12 +257,23 @@ public partial class PlayerWindow
                 Vo = MpvOptionsBuilder.VoGpuNext,
                 Ao = "wasapi",
                 LogLevel = "no",
+                ExtraOptions = GpuPreferencePolicy.ApplyMpvAdapterOptions(null, adapter),
             });
+            var engine = CreateEngine(adapterOverride);
+            var failures = engine.OptionFailures;
+            if (adapterOverride != null && GpuPreferencePolicy.ShouldRetryWithoutAdapter(failures))
+            {
+                WritePlayerDebug(
+                    $"[mpv] GPU adapter override rejected (adapter={adapterOverride}, failures=[{string.Join("; ", failures)}]) → fallback auto adapter\n");
+                try { engine.Dispose(); } catch { }
+                adapterOverride = null;
+                engine = CreateEngine(null);
+                failures = engine.OptionFailures;
+            }
             _mpv = engine;
             HookMpvEvents(engine);
-            var failures = engine.OptionFailures;
             WritePlayerDebug(
-                $"[mpv] engine initialized host=0x{host.ToInt64():X} optionFailures=[{string.Join("; ", failures)}]\n");
+                $"[mpv] engine initialized host=0x{host.ToInt64():X} gpuAdapter={(adapterOverride ?? "(auto)")} optionFailures=[{string.Join("; ", failures)}]\n");
             // 构造期设过 _volumeCache；引擎此时才真正存在，补一次。
             engine.SetVolume(_volumeCache);
             engine.SetMute(false);

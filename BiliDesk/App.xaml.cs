@@ -170,6 +170,8 @@ public const string AppVersion = "2.0.5";
         // 建后台写盘线程 + 订阅 CompositionTarget.Rendering, 输出 summary.csv/events.csv。
         // 详见 Services/PerfProbe.cs 与 docs/perf-probe.md。
         PerfProbe.Initialize(Dispatcher);
+        // 只读记录当前 GPU 偏好/适配器覆盖到 DiagnosticsState(不改任何系统设置; 供高刷新率专项诊断)。
+        BiliDesk.Services.Playback.GpuPreferencePolicy.RecordDiagnostics();
 
         // 顺带清理短视频的本地合流缓存(vcache)。
         // 平时每次合流完都会清一次, 这里再补一道: 用户如果从此不再看短视频,
