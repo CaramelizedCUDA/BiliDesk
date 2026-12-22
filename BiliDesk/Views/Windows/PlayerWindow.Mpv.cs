@@ -274,6 +274,7 @@ public partial class PlayerWindow
     /// <summary>窗口加载完成时调用：建引擎并兑现加载前挂起的起播请求。</summary>
     private void InitMpvOnLoaded()
     {
+        using var perfEvent = PerfProbe.BeginUiEvent("loaded.player");
         EnsureMpvEngine();
         var pending = _pendingPlay;
         if (pending == null) return;
@@ -423,6 +424,7 @@ public partial class PlayerWindow
     private void OnMpvPaused(int epoch)
     {
         if (_closing || epoch != _mediaEpoch) return;
+        PerfProbe.NotePlayerScene("paused");
         _pausedAtTick = Environment.TickCount64;
         // 弹幕时钟跟着视频冻结/解冻（视频暂停时弹幕不动）。
         try { SetDanmakuClockRunning(EngineIsPlaying); } catch { }
@@ -435,6 +437,7 @@ public partial class PlayerWindow
     private void OnMpvPlaybackRestart(int epoch)
     {
         if (_closing || epoch != _mediaEpoch) return;
+        PerfProbe.NotePlayerScene("playing");
         // 起播/恢复成功 —— 清掉长暂停计时与在途标记。
         _pausedAtTick = 0;
         _longPauseResumeInFlight = false;

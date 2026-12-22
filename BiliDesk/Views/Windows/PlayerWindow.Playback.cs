@@ -27,6 +27,7 @@ public partial class PlayerWindow : FluentWindow
 {
     private void OnPlayPauseClick(object sender, RoutedEventArgs e)
     {
+        using var perfEvent = PerfProbe.BeginUiEvent("click.playpause");
         if (_mpv == null) return;
 
         // 已经播完了: 按播放键就是"重播"。LibVLC 到 EOF 之后直接 Play() 有时不会回到开头,
@@ -2158,6 +2159,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void OnProgressValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
+        using var perfEvent = PerfProbe.BeginUiEvent("slider.progress");
         // 底部进度线(控制栏收起时)必须放在所有 early return 之前:
         // 心跳回写时 _updatingSlider=True, 下面会直接 return; 但那一刻 Value 已经变了,
         // 这条线要跟着走, 否则控制栏收起后进度会停在旧位置。

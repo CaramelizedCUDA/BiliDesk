@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -714,6 +714,7 @@ public partial class PlayerWindow : FluentWindow
 
     private void OnListenVolumeChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
+        using var perfEvent = PerfProbe.BeginUiEvent("slider.listenVolume");
         if (_listenVolumeUpdating || !_isListenMode) return;
         // 两条滑杆的同步统一由 SetVolume → SyncVolumeSliders 负责:
         // 这里再写一遍会变成两处各管一半, 滚轮那条路就漏了(滚轮调音量时滑条不动)。
@@ -850,6 +851,7 @@ public partial class PlayerWindow : FluentWindow
 
     private void OnListenProgressValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
+        using var perfEvent = PerfProbe.BeginUiEvent("slider.listenProgress");
         if (_listenProgressUpdating || !_isListenMode || ListenTimeText == null) return;
         TryReadPlayerLength(out var length);
         if (length <= 0) return;

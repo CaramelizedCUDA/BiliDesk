@@ -166,6 +166,11 @@ public const string AppVersion = "2.0.5";
         Svc.UiLatency = new UiLatencyMonitor(Dispatcher);
         Svc.UiLatency.Start();
 
+        // 可选性能探针(实机高刷新率/交互延迟专项): 默认关闭、零开销; 仅 BILIDESK_PERF_PROBE=1 时
+        // 建后台写盘线程 + 订阅 CompositionTarget.Rendering, 输出 summary.csv/events.csv。
+        // 详见 Services/PerfProbe.cs 与 docs/perf-probe.md。
+        PerfProbe.Initialize(Dispatcher);
+
         // 顺带清理短视频的本地合流缓存(vcache)。
         // 平时每次合流完都会清一次, 这里再补一道: 用户如果从此不再看短视频,
         // 那批文件就再也没机会被清理了。放线程池里跑, 不占启动时间。
@@ -402,6 +407,8 @@ public const string AppVersion = "2.0.5";
         Svc.FreezeWatchdog?.Stop();
         // UI 延迟监控的计时器挂在 Dispatcher 上, 退出时停掉(否则可能在拆窗口期间还 Tick 一次)
         Svc.UiLatency?.Stop();
+        // 探针: 停订阅并排空尾部 events / 最终 summary(未启用时为空操作)
+        PerfProbe.Shutdown();
         // 播放缓存: 停掉回环监听、销毁残留会话(正常情况下各播放窗口已自己清过)。
         PlaybackCacheService.Instance.Shutdown();
         // 卡片悬停预览（迁移期停用，空操作；后续用 libmpv render API 重写）。

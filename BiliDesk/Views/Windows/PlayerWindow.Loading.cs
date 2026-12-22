@@ -2817,6 +2817,7 @@ public partial class PlayerWindow : FluentWindow
     private void ShowLoading(string message)
     {
         if (_closing || LoadingOverlay == null) return;
+        PerfProbe.NotePlayerScene("loading");
         _loadingGen++;
         LoadingText.Text = message;
 

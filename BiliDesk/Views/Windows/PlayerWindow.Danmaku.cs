@@ -845,9 +845,11 @@ public partial class PlayerWindow : FluentWindow
 
     private void HideControls()
     {
+        using var perfEvent = PerfProbe.BeginUiEvent("controls.hide");
         // 聆听态由 ListenOverlay 接管鼠标; 控制栏已收起, 再走自动隐藏会把光标藏掉。
         if (_isListenMode) return;
         if (_controlsHidden || _closing) return;
+        PerfProbe.NoteControlBarTransition(shown: false);
         _controlsHidden = true;
         _controlsHideTimer?.Stop();
         ControlBar.IsHitTestVisible = false;   // 隐形时不能再吃视频区的点击/滚轮
@@ -879,10 +881,12 @@ public partial class PlayerWindow : FluentWindow
 
     private void ShowControls()
     {
+        using var perfEvent = PerfProbe.BeginUiEvent("controls.show");
         if (_isListenMode) return;
         _controlsHideTimer?.Stop();
         if (!_controlsHidden)
         {
+            PerfProbe.NoteControlBarTransition(shown: true);
             // 没藏着也要确保可见(动画/其它路径可能把透明度留成中间值)
             if (ControlBar.Opacity < 1) { ControlBar.BeginAnimation(OpacityProperty, null); ControlBar.Opacity = 1; }
             ControlBar.IsHitTestVisible = true;
@@ -892,6 +896,7 @@ public partial class PlayerWindow : FluentWindow
             return;
         }
         _controlsHidden = false;
+        PerfProbe.NoteControlBarTransition(shown: true);
         VideoAreaRoot.Cursor = System.Windows.Input.Cursors.Arrow;
         // 滑回/淡入过渡同样在分层浮层里: 过渡期间临时缓存位图, 到期自动撤。
         BeginControlBarCache();

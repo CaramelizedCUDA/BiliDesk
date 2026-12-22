@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Threading;
+using BiliDesk.Services;
 
 namespace BiliDesk.Helpers;
 
@@ -695,8 +696,10 @@ public class CardWallPanel : Panel
 
     private void OnCoverScrollChanged(object sender, ScrollChangedEventArgs e)
     {
+        using var perfEvent = PerfProbe.BeginUiEvent("scroll.main");
         // 滚动帧率统计(默认关闭, 环境变量 BILIDESK_SCROLL_PROBE=1 开启): 只记录, 不改行为。
         ScrollFrameProbe.NotifyScroll();
+        PerfProbe.NoteMainScroll();
         // 记下用户正在滚的时刻: 封面释放引发的强制 GC 必须等滚动停下来再做
         // (见 RequestTrimWhenIdle —— 滚动中触发 gen2 GC 正是"卡一下"的来源)。
         _lastCoverScrollTick = Environment.TickCount64;

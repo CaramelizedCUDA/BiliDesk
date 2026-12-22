@@ -477,6 +477,7 @@ public partial class PlayerWindow : FluentWindow
 
     private void OnVolumeChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
+        using var perfEvent = PerfProbe.BeginUiEvent("slider.volume");
         if (_mpv == null) return;
         var v = (int)VolumeSlider.Value;
         // 滑块是用户拖动时的入口, 程序化赋值(SetVolume)也会走到这 —— 同值回写, 无副作用。

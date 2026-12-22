@@ -140,10 +140,15 @@ public sealed class MpvPlayerEngine : IDisposable
     /// </summary>
     public long ReadEstimatedFrameNumber()
     {
-        var ctx = _ctx;
-        if (_disposed || ctx == IntPtr.Zero) return -1;
-        return MpvNative.GetPropertyInt64(ctx, "estimated-frame-number", MpvFormat.Int64, out var frames) >= 0
-            ? frames : -1;
+        var perf = PerfProbe.BeginMpvCall();
+        try
+        {
+            var ctx = _ctx;
+            if (_disposed || ctx == IntPtr.Zero) return -1;
+            return MpvNative.GetPropertyInt64(ctx, "estimated-frame-number", MpvFormat.Int64, out var frames) >= 0
+                ? frames : -1;
+        }
+        finally { PerfProbe.EndMpvCall("ReadEstimatedFrameNumber", perf); }
     }
 
     // ---------------------------------------------------------------- 控制
@@ -160,6 +165,15 @@ public sealed class MpvPlayerEngine : IDisposable
     /// </summary>
     public int Load(MpvMediaSource source, double startSeconds = 0, string? referrer = null,
         IReadOnlyDictionary<string, string>? extraOptions = null)
+    {
+        // 性能探针(默认关闭): 只量 mpv 同步调用耗时, 不改变任何行为。
+        var perf = PerfProbe.BeginMpvCall();
+        try { return LoadCore(source, startSeconds, referrer, extraOptions); }
+        finally { PerfProbe.EndMpvCall("Load", perf); }
+    }
+
+    private int LoadCore(MpvMediaSource source, double startSeconds, string? referrer,
+        IReadOnlyDictionary<string, string>? extraOptions)
     {
         if (source is null) throw new ArgumentNullException(nameof(source));
         var ctx = RequireContext();
@@ -214,27 +228,61 @@ public sealed class MpvPlayerEngine : IDisposable
 
     public int Pause() => SetPause(true);
 
-    public int SetPause(bool paused) => MpvNative.SetPropertyString(RequireContext(), "pause", paused ? "yes" : "no");
+    public int SetPause(bool paused)
+    {
+        var perf = PerfProbe.BeginMpvCall();
+        try { return MpvNative.SetPropertyString(RequireContext(), "pause", paused ? "yes" : "no"); }
+        finally { PerfProbe.EndMpvCall("SetPause", perf); }
+    }
 
     /// <summary>跳转。exact=true（默认）精确到帧；false 只落到关键帧。</summary>
-    public int Seek(double seconds, bool exact = true) =>
-        MpvNative.Command(RequireContext(), "seek", seconds.ToString("0.###", CultureInfo.InvariantCulture), exact ? "absolute+exact" : "absolute+keyframes");
+    public int Seek(double seconds, bool exact = true)
+    {
+        var perf = PerfProbe.BeginMpvCall();
+        try
+        {
+            return MpvNative.Command(RequireContext(), "seek", seconds.ToString("0.###", CultureInfo.InvariantCulture), exact ? "absolute+exact" : "absolute+keyframes");
+        }
+        finally { PerfProbe.EndMpvCall("Seek", perf); }
+    }
 
-    public int SetSpeed(double rate) =>
-        MpvNative.SetPropertyString(RequireContext(), "speed", rate.ToString("0.###", CultureInfo.InvariantCulture));
+    public int SetSpeed(double rate)
+    {
+        var perf = PerfProbe.BeginMpvCall();
+        try { return MpvNative.SetPropertyString(RequireContext(), "speed", rate.ToString("0.###", CultureInfo.InvariantCulture)); }
+        finally { PerfProbe.EndMpvCall("SetSpeed", perf); }
+    }
 
     /// <summary>音量 0–100（与现有设置 PlayerVolume 同口径）。</summary>
-    public int SetVolume(double volume) =>
-        MpvNative.SetPropertyString(RequireContext(), "volume", volume.ToString("0.###", CultureInfo.InvariantCulture));
+    public int SetVolume(double volume)
+    {
+        var perf = PerfProbe.BeginMpvCall();
+        try { return MpvNative.SetPropertyString(RequireContext(), "volume", volume.ToString("0.###", CultureInfo.InvariantCulture)); }
+        finally { PerfProbe.EndMpvCall("SetVolume", perf); }
+    }
 
-    public int SetMute(bool mute) => MpvNative.SetPropertyString(RequireContext(), "mute", mute ? "yes" : "no");
+    public int SetMute(bool mute)
+    {
+        var perf = PerfProbe.BeginMpvCall();
+        try { return MpvNative.SetPropertyString(RequireContext(), "mute", mute ? "yes" : "no"); }
+        finally { PerfProbe.EndMpvCall("SetMute", perf); }
+    }
 
     /// <summary>选择音轨：aid 为 mpv 的轨道 id（字符串）；"auto" = 自动，"no" = 禁用音频。</summary>
-    public int SetAudioTrack(string track) =>
-        MpvNative.SetPropertyString(RequireContext(), "aid", string.IsNullOrWhiteSpace(track) ? "auto" : track.Trim());
+    public int SetAudioTrack(string track)
+    {
+        var perf = PerfProbe.BeginMpvCall();
+        try { return MpvNative.SetPropertyString(RequireContext(), "aid", string.IsNullOrWhiteSpace(track) ? "auto" : track.Trim()); }
+        finally { PerfProbe.EndMpvCall("SetAudioTrack", perf); }
+    }
 
     /// <summary>停止并卸载当前文件（会收到 reason=stop 的 EndFile 事件）。</summary>
-    public int Stop() => MpvNative.Command(RequireContext(), "stop");
+    public int Stop()
+    {
+        var perf = PerfProbe.BeginMpvCall();
+        try { return MpvNative.Command(RequireContext(), "stop"); }
+        finally { PerfProbe.EndMpvCall("Stop", perf); }
+    }
 
     /// <summary>透传任意 mpv 命令（留给上层处理罕见操作；常规播放请用上面的专用方法）。</summary>
     public int Command(params string[] args) => MpvNative.Command(RequireContext(), args);
@@ -248,6 +296,13 @@ public sealed class MpvPlayerEngine : IDisposable
     /// 也不会动其它字幕轨。命令本身是同步的，轨道表在返回时已可见。
     /// </summary>
     public int AddExternalSubtitle(string path, string title, string lang, out string error)
+    {
+        var perf = PerfProbe.BeginMpvCall();
+        try { return AddExternalSubtitleCore(path, title, lang, out error); }
+        finally { PerfProbe.EndMpvCall("AddExternalSubtitle", perf); }
+    }
+
+    private int AddExternalSubtitleCore(string path, string title, string lang, out string error)
     {
         error = "";
         var ctx = _ctx;
@@ -277,14 +332,25 @@ public sealed class MpvPlayerEngine : IDisposable
     /// <summary>移除指定 id 的外部字幕轨（只动这一条轨道，其它字幕/视频/音频轨不受影响）。</summary>
     public int RemoveExternalSubtitle(int trackId)
     {
-        var ctx = _ctx;
-        if (!IsUsable || ctx == IntPtr.Zero) return -1;
-        return MpvNative.Command(ctx, "sub-remove", trackId.ToString(CultureInfo.InvariantCulture));
+        var perf = PerfProbe.BeginMpvCall();
+        try
+        {
+            var ctx = _ctx;
+            if (!IsUsable || ctx == IntPtr.Zero) return -1;
+            return MpvNative.Command(ctx, "sub-remove", trackId.ToString(CultureInfo.InvariantCulture));
+        }
+        finally { PerfProbe.EndMpvCall("RemoveExternalSubtitle", perf); }
     }
 
     // ---------------------------------------------------------------- 直接读属性（罕见值，例如分辨率/渲染像素格式）
 
-    public string? GetPropertyString(string name) => IsUsable ? MpvNative.GetPropertyString(_ctx, name) : null;
+    public string? GetPropertyString(string name)
+    {
+        if (!IsUsable) return null;
+        var perf = PerfProbe.BeginMpvCall();
+        try { return MpvNative.GetPropertyString(_ctx, name); }
+        finally { PerfProbe.EndMpvCall("GetPropertyString:" + name, perf); }
+    }
 
     public double? GetPropertyDouble(string name)
     {
@@ -309,6 +375,13 @@ public sealed class MpvPlayerEngine : IDisposable
     /// 拿不到（未加载文件/正在拆解）返回空列表。仅给上层做音轨自愈/诊断，低频调用。
     /// </summary>
     public IReadOnlyList<MpvTrackInfo> GetTracks()
+    {
+        var perf = PerfProbe.BeginMpvCall();
+        try { return GetTracksCore(); }
+        finally { PerfProbe.EndMpvCall("GetTracks(track-list)", perf); }
+    }
+
+    private IReadOnlyList<MpvTrackInfo> GetTracksCore()
     {
         var ctx = _ctx;
         if (!IsUsable || ctx == IntPtr.Zero) return Array.Empty<MpvTrackInfo>();

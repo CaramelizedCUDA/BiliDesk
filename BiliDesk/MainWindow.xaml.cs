@@ -67,6 +67,8 @@ public partial class MainWindow : FluentWindow
         PartitionCol2.ItemsSource = PartitionCatalog.Columns[2];
 
         Loaded += OnLoaded;
+        // 可选性能探针: 仅 BILIDESK_PERF_PROBE=1 时按窗口路由 frames; 关闭时不订阅任何东西。
+        PerfProbe.AttachWindow(this, "main");
 
         // 失焦后的空闲回收: 等 5 秒确认不是"快速 Alt-Tab 回来", 再做一次阻塞式 GC + 交还工作集
         // (工作集不显式 EmptyWorkingSet 就不会主动还给系统)。
@@ -408,6 +410,7 @@ public partial class MainWindow : FluentWindow
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
+        using var perfEvent = PerfProbe.BeginUiEvent("loaded.main");
         // 主界面窗口记忆: 构造期的定位在 PerMonitorV2 高缩放下可能是偏的(与播放器同因),
         // 实体化后再套一次, 再按真实显示器做一次"副屏被拔"的可见性兜底。
         ReapplyRememberedMainPlacement();
@@ -479,6 +482,7 @@ public partial class MainWindow : FluentWindow
     /// </summary>
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
     {
+        using var perfEvent = PerfProbe.BeginUiEvent("closing.main");
         // 必须放在"关闭到托盘"分支之前: 那条路会 Cancel 这次关闭, 但关闭窗口本身仍应记住位置。
         SaveMainWindowPlacement();
         if (!App.IsExiting && Svc.Settings.CloseToTray)
@@ -510,6 +514,7 @@ public partial class MainWindow : FluentWindow
     /// </summary>
     private void OnNavClick(object sender, RoutedEventArgs e)
     {
+        using var perfEvent = PerfProbe.BeginUiEvent("click.nav");
         if (sender is FrameworkElement { Tag: PageKey key }) _vm.Navigate(key);
     }
 

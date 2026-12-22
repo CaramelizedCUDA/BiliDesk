@@ -8,6 +8,7 @@ using System.Windows;
 using System.Windows.Media;
 using System.Windows.Threading;
 using BiliDesk.Helpers;
+using BiliDesk.Services;
 
 namespace BiliDesk.Views;
 
@@ -204,6 +205,7 @@ public partial class PlayerWindow
     /// </summary>
     private void DisarmDanmakuAss()
     {
+        PerfProbe.NotePlayerDanmaku(false);
         _danmakuAss.Gen++;
         _danmakuAss.Dirty = false;
         StopDanmakuAssDebounce();
@@ -247,6 +249,7 @@ public partial class PlayerWindow
     /// <summary>换片/重置时调用(ResetForNewMedia): mpv 会随文件卸载旧字幕轨, 这里不发 sub-remove, 只清状态/删文件/作废在途生成。</summary>
     private void ResetDanmakuAssForNewMedia()
     {
+        PerfProbe.NotePlayerDanmaku(false);
         _danmakuAss.Gen++;
         _danmakuAss.Dirty = false;
         _danmakuAss.Generating = false;
@@ -502,6 +505,7 @@ public partial class PlayerWindow
         _danmakuAss.FilePath = filePath;
         _danmakuAss.Epoch = epoch;
         _danmakuAss.Active = true;
+        PerfProbe.NotePlayerDanmaku(true);
         // 空降时间点命中框随轨道一起生效(ASS 模式没有 WPF 元素, HitDanmakuTimestamp 改用这份元数据)。
         _danmakuAss.Hits = result.Hits;
         _danmakuAss.HitScale = hitScale;
@@ -528,6 +532,7 @@ public partial class PlayerWindow
         // 失败前若已有旧弹幕轨在显示(重建失败场景), 必须先摘掉它: 否则旧 ASS 轨与回退后的 WPF 弹幕会两套同时显示。
         if (_danmakuAss.TrackId >= 0 || _danmakuAss.FilePath.Length > 0) RemoveDanmakuAssTrackCore();
         _danmakuAss.Unavailable = true;
+        PerfProbe.NotePlayerDanmaku(false);
         if (!_danmakuAss.UnavailableLogged)
         {
             _danmakuAss.UnavailableLogged = true;

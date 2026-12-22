@@ -58,6 +58,8 @@ public partial class PlayerWindow : FluentWindow
         LocationChanged += OnPlayerLocationChanged;
         Closed += OnClosed;
         Loaded += OnLoaded;
+        // 可选性能探针: 仅 BILIDESK_PERF_PROBE=1 时按窗口路由 frames; 关闭时不订阅任何东西。
+        PerfProbe.AttachWindow(this, "player");
         PreviewKeyDown += OnPreviewKeyDown;
         // 松开 → 时结束"长按倍速"(见 OnPreviewKeyUp)
         PreviewKeyUp += OnPreviewKeyUp;

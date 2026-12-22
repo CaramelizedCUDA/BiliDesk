@@ -28,6 +28,7 @@ public partial class PlayerWindow : FluentWindow
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
     {
+        using var perfEvent = PerfProbe.BeginUiEvent("closing.player");
         // 必须在最前面: 下面会把全屏态(WindowStyle/WindowState)还原成普通窗口,
         // 之后再读几何就变成了还原后的值, 记忆会失效。
         SavePlayerWindowPlacement();
@@ -65,6 +66,7 @@ public partial class PlayerWindow : FluentWindow
                 _isLive, _isLocalPlayback);
 
             _closing = true;
+            PerfProbe.NotePlayerScene("close");
             CancelInfoScrollRestore();
             // 关闭后「播放页」按钮必须立刻收起(PlayerService 的 Closed 会再来一次兜底)。
             NotifyPlaybackStateChanged();
