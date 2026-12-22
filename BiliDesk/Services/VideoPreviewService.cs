@@ -344,6 +344,7 @@ public sealed class VideoPreviewService
 
         private WriteableBitmap? _frame;
         private int _uiPumpQueued;
+        private long _lastPumpTs;
         private int _teardownStarted;
         private volatile bool _disposed;
         private bool _runtimeRegistered;
@@ -406,7 +407,6 @@ public sealed class VideoPreviewService
         /// </summary>
         private void RenderLoop()
         {
-            var sw = System.Diagnostics.Stopwatch.StartNew();
             try
             {
                 while (!_disposed)
@@ -418,6 +418,9 @@ public sealed class VideoPreviewService
                     if (render == null) break;
                     if (!render.HasFrame()) continue;
 
+                    // 跟随源帧率（见 VideoPreviewPolicy 说明）：mpv 的 render_update 只在有新帧时
+                    // 唤醒这里，已移除上一轮 Thread.Sleep(33ms) 的 30fps 上限；探针记录单帧软渲染耗时。
+                    var perfRender = PerfProbe.BeginTimed();
                     EnsureSurface();
                     IntPtr write;
                     int w, h, stride;
@@ -430,6 +433,7 @@ public sealed class VideoPreviewService
                     }
                     if (write == IntPtr.Zero || w <= 0 || h <= 0) continue;
                     if (render.Render(write, w, h, stride) < 0) continue;
+                    PerfProbe.EndTimed("preview/render", perfRender, 8.3, "thread=bg");
 
                     Interlocked.Exchange(ref _framesSeen, 1);
                     lock (_frameGate)
@@ -438,15 +442,6 @@ public sealed class VideoPreviewService
                         _frontSerial++;
                     }
                     QueueUiPump();
-
-                    // 约 30fps 上限（见 VideoPreviewPolicy.FrameIntervalMs）：预览是"看个意思"，
-                    // 不需要把后台软解/软渲染与 UI 贴图线程跑满。
-                    var wait = VideoPreviewPolicy.FrameWaitMs(sw.ElapsedMilliseconds);
-                    if (wait > 0)
-                    {
-                        try { Thread.Sleep(wait); } catch { break; }
-                    }
-                    sw.Restart();
                 }
             }
             catch { /* 拆解/换流瞬间的异常不影响卡片 */ }
@@ -495,6 +490,7 @@ public sealed class VideoPreviewService
             Interlocked.Exchange(ref _uiPumpQueued, 0);
             if (_disposed) return;
             WriteableBitmap? created = null;
+            var perfPump = PerfProbe.BeginTimed();
             lock (_frameGate)
             {
                 if (_frontPtr == IntPtr.Zero || _frontSerial == _copiedSerial ||
@@ -515,6 +511,14 @@ public sealed class VideoPreviewService
                 catch { return; /* 拆解/换尺寸瞬间忽略 */ }
                 _copiedSerial = _frontSerial;
             }
+            if (perfPump != 0)
+            {
+                if (_lastPumpTs != 0)
+                    PerfProbe.RecordValue("preview/pump_interval",
+                        (perfPump - _lastPumpTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+                _lastPumpTs = perfPump;
+            }
+            PerfProbe.EndTimed("preview/pump", perfPump, 8.3, "thread=ui");
             if (created != null)
             {
                 try { Target.OnPreviewStarted(created); }

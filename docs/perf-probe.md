@@ -51,6 +51,7 @@ $env:BILIDESK_PERF_PROBE = "1"
 | `ui/<事件>` | UI 事件处理函数进入→返回耗时(ms) | 现有埋点：`loaded.main`、`closing.main`、`click.nav`、`scroll.main`、`loaded.player`、`closing.player`、`click.playpause`、`slider.progress`、`slider.volume`、`slider.listenProgress`、`slider.listenVolume`、`controls.show`、`controls.hide` |
 | `input_frame/<事件>` | UI 事件进入→下一次 `CompositionTarget.Rendering` 回调(ms) | 含处理耗时 + 等下一帧；每个事件名每帧只取最后一次(高频滚动不会灌水) |
 | `mpv/<操作>` / `mpv_ui/<操作>` | 原生 mpv 同步调用耗时(ms)；`mpv_ui/*` 只统计发生在 UI 线程的调用 | 操作：`Load`、`Stop`、`Seek`、`SetPause`、`SetSpeed`、`SetVolume`、`SetMute`、`SetAudioTrack`、`AddExternalSubtitle`、`RemoveExternalSubtitle`、`GetPropertyString:<属性名>`（如 `GetPropertyString:osd-dimensions`、`GetPropertyString:aid`）、`GetTracks(track-list)`、`ReadEstimatedFrameNumber` |
+| `preview/render` / `preview/pump` / `preview/pump_interval` | 悬停预览：后台软件渲染单帧耗时、UI 线程 `WritePixels` 贴图耗时、相邻贴图起点间隔(ms) | 用于衡量“预览恢复跟随源帧率(去掉 30fps 上限)”的真实代价与贴图节奏 |
 
 场景钩子（均只在探针开启时生效）：
 

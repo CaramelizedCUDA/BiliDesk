@@ -63,25 +63,15 @@ public static class VideoPreviewPolicy
     public const int FrameMaxHeight = 480;
 
     /// <summary>
-    /// 预览的渲染帧间隔上限(毫秒, ~30fps)。
+    /// 预览渲染跟随源帧率（不再人为限到 30fps）。
     ///
-    /// 预览走 libmpv 软件渲染(后台线程) + UI 线程 WriteableBitmap.WritePixels 贴图,
-    /// 每一帧都是一次整幅 BGR0 拷贝(最坏约 0.9MB)并会让卡片内 ImageBrush 重绘。
-    /// 之前 RenderLoop 按 16ms 排帧(约 60fps), 与注释里写的 "最多约 30fps" 不符:
-    /// 鼠标停在首页卡片上时, 后台软解/软渲染线程与 UI 贴图频率都被白白翻了一倍,
-    /// 滚动或点击的同一时间段里和主界面抢 CPU / UI 线程 —— 观感就是悬停越久、页面越钝。
-    /// 预览只是"看个意思", 30fps 已足够顺眼, 把上限钉在 33ms: 后台软渲染与 UI 贴图频率减半,
-    /// 画面语义不变。
+    /// 上一轮把 RenderLoop 每帧 sleep 到 33ms 上限，理由是"看个意思，减半软渲染/贴图频率"；
+    /// 高刷新率专项审查指出这是靠降帧冒充优化：60fps 源在预览里被压到约 28fps，观感明显低于
+    /// 显示器能力。现在 RenderLoop 只在 mpv 的 render_update 信号到来时渲染最新帧
+    /// (AutoResetEvent 自然合并突发，不再 Thread.Sleep)，源 30/60/120fps 都能跟上；
+    /// 代价由 PerfProbe 的 preview/render、preview/pump、preview/pump_interval 实测(A/B)。
     /// </summary>
-    public const int FrameIntervalMs = 33;
-
-    /// <summary>
-    /// 渲染完一帧后还要睡多久(毫秒)才能开始下一帧。纯函数, 直接单测。
-    /// 画面渲染本身已经用掉的时间要扣掉; 已超时或入参非法(负数/时钟回拨)时返回 0, 不产生负等待。
-    /// </summary>
-    public static int FrameWaitMs(long elapsedMs) => elapsedMs >= FrameIntervalMs || elapsedMs < 0
-        ? 0
-        : FrameIntervalMs - (int)elapsedMs;
+    public const bool FollowsSourceFrameRate = true;
 
     /// <summary>
     /// 把源画面按宽高比缩放进预览框, 返回 vmem 缓冲的尺寸。

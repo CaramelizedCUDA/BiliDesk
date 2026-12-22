@@ -104,16 +104,10 @@ public class VideoPreviewPolicyTests
     public void FitFrame_InvalidSource_ReturnsZero(int sw, int sh)
         => Assert.Equal((0, 0), VideoPreviewPolicy.FitFrame(sw, sh));
 
-    [Theory]
-    [InlineData(0, VideoPreviewPolicy.FrameIntervalMs)]   // 刚渲染完: 完整等满一个间隔
-    [InlineData(10, VideoPreviewPolicy.FrameIntervalMs - 10)] // 渲染耗时从等待里扣掉
-    [InlineData(VideoPreviewPolicy.FrameIntervalMs, 0)]    // 已经用满一帧预算: 不再等
-    [InlineData(VideoPreviewPolicy.FrameIntervalMs + 50, 0)] // 慢帧: 绝不负等待
-    [InlineData(-5, 0)]                                   // 时钟回拨/非法输入按 0 处理
-    public void FrameWait_CapsPreviewAtTargetInterval(long elapsedMs, int expectedWaitMs)
+    [Fact]
+    public void Preview_FollowsSourceFrameRate_NoArtificial30FpsCap()
     {
-        Assert.Equal(expectedWaitMs, VideoPreviewPolicy.FrameWaitMs(elapsedMs));
-        // 30fps 上限：一帧间隔不应短于注释宣称的 ~33ms 档(允许 30fps 的 33ms 向下取整误差)。
-        Assert.InRange(VideoPreviewPolicy.FrameIntervalMs, 33, 34);
+        // 高刷新率专项: 上一轮把预览渲染 Thread.Sleep 到 ~30fps 的上限已移除, 改为跟随源帧率。
+        Assert.True(VideoPreviewPolicy.FollowsSourceFrameRate);
     }
 }

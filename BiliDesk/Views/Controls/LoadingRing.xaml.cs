@@ -82,8 +82,8 @@ public partial class LoadingRing : UserControl
         {
             RepeatBehavior = RepeatBehavior.Forever,
         };
-        // 转圈 1 秒一圈: 30 步/圈已足够平滑, 不必跟着 165Hz 屏每帧刷新(主窗口硬件加速时省合成开销)。
-        Timeline.SetDesiredFrameRate(anim, BiliDesk.Helpers.UiAnimationPolicy.SpinnerFps);
+        // 转圈 1 秒一圈: 跟随显示器刷新率采样(高刷新率专项已移除 30fps 的 DesiredFrameRate 硬限)。
+        // 起停仍由 StartSpin/StopSpin 按可见性控制, 不可见/卸载即停, 不会在后台空转。
         Storyboard.SetTarget(anim, Rot);
         Storyboard.SetTargetProperty(anim, new PropertyPath(RotateTransform.AngleProperty));
 
