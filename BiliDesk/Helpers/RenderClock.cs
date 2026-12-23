@@ -15,8 +15,14 @@ namespace BiliDesk.Helpers;
 /// 显示器 vblank(本机 165Hz 实测 158-165Hz)。
 ///
 /// 做法: 主窗口放一个 6x6 的容器，里面是动画元素 + 完全覆盖它的同色不透明层(视觉上不可见，
-/// 也不参与命中测试)。滚动等 Rendering 驱动的交互开始时 Acquire()，结束时 Release() 停掉动画，
-/// 空闲期零渲染开销、不唤醒 GPU。
+/// 也不参与命中测试)。滚动等 Rendering 驱动的交互开始时 Acquire()，结束时 Release() 停掉动画。
+///
+/// 第四轮:
+///   · Stop 只清动画，不再把 holder 切回 Collapsed —— 避免每次启停都触发一次布局/视觉树失效；
+///     静态 6×6 元素在没有 Timeline 时不会产生持续渲染或 GPU 唤醒（空闲功耗路径不变）。
+///   · 复用同一个 TranslateTransform；Acquire 只启动动画、Release 只移除动画。
+///   · 与 WheelScroll 的 Release 宽限(停止后 600ms)配合：相邻滚动不必反复冷启动时钟；
+///     真正空闲超过宽限后时钟停止。
 /// </summary>
 public static class RenderClock
 {
@@ -57,9 +63,13 @@ public static class RenderClock
         if (!holder.Dispatcher.CheckAccess()) { holder.Dispatcher.BeginInvoke(new Action(Start)); return; }
         _running = true;
         ScrollDiag.Note("clockstart", 0, 0);
-        holder.Visibility = Visibility.Visible;
-        _transform = new TranslateTransform();
-        dot.RenderTransform = _transform;
+        // 仅首次切 Visible（此后即使 Release 也保持这个 6×6、同色、不可命中的静态元素）。
+        if (holder.Visibility != Visibility.Visible) holder.Visibility = Visibility.Visible;
+        if (_transform == null)
+        {
+            _transform = new TranslateTransform();
+            dot.RenderTransform = _transform;
+        }
         var anim = new DoubleAnimation(0, 3, TimeSpan.FromSeconds(1))
         {
             RepeatBehavior = RepeatBehavior.Forever,
@@ -75,7 +85,7 @@ public static class RenderClock
         _running = false;
         ScrollDiag.Note("clockstop", 0, 0);
         try { _transform?.BeginAnimation(TranslateTransform.XProperty, null); } catch { }
-        _transform = null;
-        holder.Visibility = Visibility.Collapsed;
+        if (_transform != null) _transform.X = 0;
+        // 不切 Collapsed：没有 Timeline 时 WPF 不产生持续呈现；避免下一次 Acquire 再触发一轮布局失效。
     }
 }

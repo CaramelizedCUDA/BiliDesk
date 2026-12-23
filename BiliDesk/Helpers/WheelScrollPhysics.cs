@@ -20,14 +20,15 @@ public static class WheelScrollPhysics
     /// <summary>质量(mass)。与 stiffness/damping 一起决定弹簧的固有频率。</summary>
     public const double Mass = 1.0;
 
-    /// <summary>刚度(stiffness)。越大追得越急。</summary>
-    public const double Stiffness = 1600.0;
+    /// <summary>刚度(stiffness)。越大追得越急。第四轮: 1600 → 2200，缩短末端收敛。</summary>
+    public const double Stiffness = 2200.0;
 
     /// <summary>
-    /// 阻尼比(damping ratio)。1 = 临界阻尼; &gt;1 过阻尼(收尾更缓、无回弹); &lt;1 有弹性回弹。
-    /// 1.3 是"柔和但跟手"的甜点: 一格约 0.2~0.3 秒落位, 连滚时带着速度顺滑续走。
+    /// 阻尼比(damping ratio)。1 = 临界阻尼; &gt;1 过阻尼(无回弹); &lt;1 有弹性回弹。
+    /// 第四轮: 1.3 → 1.05。仍严格过阻尼(无回弹/不过冲)，但 120px 单格从最后输入到误差
+    /// &lt;0.5px 落位的理论时间由 ~305ms 缩到 ~182ms；连滚仍保留当前速度顺滑续走。
     /// </summary>
-    public const double DampingRatio = 1.3;
+    public const double DampingRatio = 1.05;
 
     /// <summary>阻尼系数 c = ratio · 2·√(m·k)。由上面三个常量推出, 不要单独改。</summary>
     public static double Damping => DampingValue;

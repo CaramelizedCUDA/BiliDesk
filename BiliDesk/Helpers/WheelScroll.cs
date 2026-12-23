@@ -6,6 +6,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 
 namespace BiliDesk.Helpers;
 
@@ -167,16 +168,57 @@ public static class WheelScroll
     private static bool _installed;
     private static bool _renderingHooked;
     private static bool _clockHeld;
+    private static long _lastTick;
 
-    /// <summary>按 Active 是否非空同步高刷新渲染时钟(见 RenderClock): 滚动开始 Acquire, 全部停稳 Release。</summary>
+    /// <summary>首段动画的首个推进最多按一个 120Hz 帧预算计(见 OnRendering)。</summary>
+    private const double FirstFrameMaxSeconds = 1.0 / 120.0;
+
+    /// <summary>输入到达时提前推进的一小步: 一个 165Hz 周期(见 OnWheel/AdvanceOne)。</summary>
+    private const double ImmediateFirstStepSeconds = 1.0 / 165.0;
+
+    /// <summary>本段动画是否还未做过首次推进(首帧 dt 上限)。</summary>
+    private static bool _firstFrame = true;
+
+    /// <summary>停止滚动后先保持渲染时钟的宽限(ms): 相邻两次滚动(停 100~500ms 再滚)不再冷启动。</summary>
+    private const int RenderClockTailMs = 600;
+    private static DispatcherTimer? _clockTailTimer;
+
+    /// <summary>
+    /// 滚动开始 Acquire；Active 清空后延迟 RenderClockTailMs 才 Release(到期再确认一次 Active 为空)。
+    /// </summary>
     private static void UpdateRenderClock()
     {
         var need = Active.Count > 0;
-        if (need == _clockHeld) return;
-        _clockHeld = need;
-        if (need) RenderClock.Acquire(); else RenderClock.Release();
+        if (need)
+        {
+            if (_clockTailTimer != null && _clockTailTimer.IsEnabled) _clockTailTimer.Stop();
+            if (!_clockHeld)
+            {
+                _clockHeld = true;
+                RenderClock.Acquire();
+            }
+            return;
+        }
+        if (!_clockHeld) return;
+        if (_clockTailTimer == null)
+        {
+            _clockTailTimer = new DispatcherTimer(DispatcherPriority.Background)
+            {
+                Interval = TimeSpan.FromMilliseconds(RenderClockTailMs),
+            };
+            _clockTailTimer.Tick += (_, _) =>
+            {
+                _clockTailTimer?.Stop();
+                if (Active.Count == 0 && _clockHeld)
+                {
+                    _clockHeld = false;
+                    RenderClock.Release();
+                }
+            };
+        }
+        _clockTailTimer.Stop();
+        _clockTailTimer.Start();
     }
-    private static long _lastTick;
 
     public static void Install()
     {
@@ -240,6 +282,19 @@ public static class WheelScroll
         EnsureRendering();
         UpdateRenderClock();
 
+        if (!animating)
+        {
+            _firstFrame = true;
+            // 第四轮: 输入处理的同一调用栈里先推进一个 165Hz 周期的小步并提交给 ScrollViewer。
+            // 真实时间基准同步前移同样长度：后续每帧仍按真实经过时间推进，总时长/总位移不变；
+            // 这样紧接着的 Rendering/Render 周期(不必等下次回调再起第一小步)已经带着自然起步位移。
+            var tickNow = Stopwatch.GetTimestamp();
+            _firstFrame = false;
+            AdvanceOne(sv, ImmediateFirstStepSeconds);
+            _lastTick = tickNow + (long)(ImmediateFirstStepSeconds * Stopwatch.Frequency);
+            UpdateRenderClock();
+        }
+
         e.Handled = true;
     }
 
@@ -283,7 +338,7 @@ public static class WheelScroll
 
     /// <summary>
     /// 每渲染帧把弹簧状态沿真实 dt 推进一次(解析解见 <see cref="WheelScrollPhysics.Step"/>)。
-    /// 每帧只朝当前目标走一小步位移, 交给 ScrollViewer 时保留小数 —— 亚像素累积, 平滑无台阶。
+    /// 每帧只朝当前目标走一小步位移, 交给滚动区时保留小数 —— 亚像素累积, 平滑无台阶。
     /// </summary>
     private static void OnRendering(object? sender, EventArgs e)
     {
@@ -293,6 +348,13 @@ public static class WheelScroll
         if (dt < MinFrameSeconds) return;   // 同一帧里的重复回调: 不更新 _lastTick, 让时间累计到下一帧
         _lastTick = now;
         if (dt > MaxFrameSeconds) dt = MaxFrameSeconds;   // 首帧/断点恢复等异常间隔, 别拿来一次冲一大段
+        if (_firstFrame)
+        {
+            // 冷启动首个 Rendering 回调可能被 15.6/31.25ms 空闲定时器拉长；首段动画最多只走 1/120s，
+            // 后续帧按真实 dt 继续（防止一帧就跳过大半个首格）。输入到达时的立即小步见 OnWheel。
+            _firstFrame = false;
+            if (dt > FirstFrameMaxSeconds) dt = FirstFrameMaxSeconds;
+        }
 
         // 快照: 下面的 ScrollToVerticalOffset 会同步触发 ScrollChanged,
         // 那里可能在"外部滚动让位"里把元素从 Active 移除 —— 不能边遍历边改。
@@ -300,47 +362,7 @@ public static class WheelScroll
         _iterationSnapshot.AddRange(Active);
         foreach (var sv in _iterationSnapshot)
         {
-            if (!GetAnimating(sv)) { Active.Remove(sv); continue; }
-
-            var max = Math.Max(0, sv.ScrollableHeight);
-            var current = GetCurrentOffset(sv);
-            var target = Math.Clamp(GetTargetOffset(sv), 0, max);
-            var velocity = GetVelocity(sv);
-
-            // 内容塌缩到不可滚: 直接落位, 别让弹簧去追一个不存在的目标。
-            if (max <= 0)
-            {
-                SetTargetOffset(sv, 0);
-                SetVelocity(sv, 0);
-                PushOffset(sv, 0);
-                SetAnimating(sv, false);
-                Active.Remove(sv);
-                continue;
-            }
-
-            // 目标被布局夹过(内容变短)时同步收回, 免得下一段从越界目标起算。
-            SetTargetOffset(sv, target);
-
-            WheelScrollPhysics.Step(current - target, velocity, dt,
-                out var newError, out var newVelocity);
-            var next = target + newError;
-
-            // 越界(过冲或目标在边界外): 钉在边界上并清速度。
-            if (next < 0) { next = 0; newVelocity = 0; }
-            else if (next > max) { next = max; newVelocity = 0; }
-
-            if (Math.Abs(target - next) <= SnapEpsilon)
-            {
-                SetVelocity(sv, 0);
-                PushOffset(sv, target);
-                SetAnimating(sv, false);
-                Active.Remove(sv);
-                continue;
-            }
-
-            SetVelocity(sv, newVelocity);
-            ScrollDiag.Note("push", next, dt * 1000.0);
-            PushOffset(sv, next);
+            AdvanceOne(sv, dt);
         }
 
         UpdateRenderClock();
@@ -349,6 +371,55 @@ public static class WheelScroll
             CompositionTarget.Rendering -= OnRendering;
             _renderingHooked = false;
         }
+    }
+
+    /// <summary>
+    /// 把单个滚动区的弹簧沿 dt 推进一步并写回；到达/内容塌缩时收尾并移出 Active。
+    /// 与帧率解耦：连续小步与一次大步由同一解析解推进，总位移/时间一致。
+    /// </summary>
+    private static void AdvanceOne(ScrollViewer sv, double dt)
+    {
+        if (!GetAnimating(sv)) { Active.Remove(sv); return; }
+
+        var max = Math.Max(0, sv.ScrollableHeight);
+        var current = GetCurrentOffset(sv);
+        var target = Math.Clamp(GetTargetOffset(sv), 0, max);
+        var velocity = GetVelocity(sv);
+
+        // 内容塌缩到不可滚: 直接落位, 别让弹簧去追一个不存在的目标。
+        if (max <= 0)
+        {
+            SetTargetOffset(sv, 0);
+            SetVelocity(sv, 0);
+            PushOffset(sv, 0);
+            SetAnimating(sv, false);
+            Active.Remove(sv);
+            return;
+        }
+
+        // 目标被布局夹过(内容变短)时同步收回, 免得下一段从越界目标起算。
+        SetTargetOffset(sv, target);
+
+        WheelScrollPhysics.Step(current - target, velocity, dt,
+            out var newError, out var newVelocity);
+        var next = target + newError;
+
+        // 越界(过冲或目标在边界外): 钉在边界上并清速度。
+        if (next < 0) { next = 0; newVelocity = 0; }
+        else if (next > max) { next = max; newVelocity = 0; }
+
+        if (Math.Abs(target - next) <= SnapEpsilon)
+        {
+            SetVelocity(sv, 0);
+            PushOffset(sv, target);
+            SetAnimating(sv, false);
+            Active.Remove(sv);
+            return;
+        }
+
+        SetVelocity(sv, newVelocity);
+        ScrollDiag.Note("push", next, dt * 1000.0);
+        PushOffset(sv, next);
     }
 
     // ------------------------------------------------------------ 外部滚动让位
